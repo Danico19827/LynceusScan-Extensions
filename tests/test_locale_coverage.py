@@ -32,13 +32,24 @@ ALLOW_IDENTICAL = {
     "x {x}  y {y}", "{size} ({p}%)",
     "json", "csv", "sor", "ror", "SOR", "ROR",
     "first", "last", "single", "multiple",
+    "remove_overlap", "remove_synthetic", "remove_all_qa", "only_overlap",
+    "min", "max",
+    # Merge stack labels: product code + plug number, universal.
+    "DTM 1", "DTM 2", "DTM 3", "DTM 4",
+    "DTM 5", "DTM 6", "DTM 7", "DTM 8",
+    "DSM 1", "DSM 2", "DSM 3", "DSM 4",
+    "DSM 5", "DSM 6", "DSM 7", "DSM 8",
+    "CHM 1", "CHM 2", "CHM 3", "CHM 4",
+    "CHM 5", "CHM 6", "CHM 7", "CHM 8",
+    "Raster 1", "Raster 2", "Raster 3", "Raster 4",
+    "Raster 5", "Raster 6", "Raster 7", "Raster 8",
     "Zoom 100%",
 }
 
 ALLOW_PER_LANG = {
     "it": {"File", "Input", "Output", "Raster", "Repository", "Copyright",
-           "Area"},
-    "pt-BR": {"Raster", "classes", "latitude", "longitude"},
+           "Area", "No", "OK"},
+    "pt-BR": {"Raster", "classes", "latitude", "longitude", "Flags", "OK"},
     "fr": {
         # Genuine French cognates / established French UI conventions.
         "Pause", "Extensions", "Extensions...", "Description", "Copyright",
@@ -47,9 +58,9 @@ ALLOW_PER_LANG = {
         "Segment {k}/{n} · {points} points", "max {v}", "min {v}",
         "latitude", "longitude", "(minimum)", "Performance", "Contact",
         "Multispectral", "Image", "action", "classes", "mode",
-        "exclusion",
+        "exclusion", "OK",
     },
-    "es": set(),
+    "es": {"No"},
     "ru": set(),
     "zh": set(),
     "hi": set(),

@@ -18,7 +18,7 @@ import urllib.error
 from pathlib import Path
 from typing import Optional
 
-from lynceus.nodes.ports import PortDef, PortType
+from lynceus.nodes.ports import PortType
 
 
 # ---------------------------------------------------------------------------
@@ -34,11 +34,11 @@ NODE_HOMEPAGE = "https://danico19827.github.io/LynceusScan-Web/extensions/"
 NODE_EULA = "Provided as-is without warranty of any kind."
 
 INPUTS = (
-    PortDef(PortType.POINT_CLOUD, "LAS Source"),
+    PortType.POINT_CLOUD,
 )
 
 OUTPUTS = (
-    PortDef(PortType.TABLE_CSV, "weather_data"),
+    PortType.TABLE_CSV,
 )
 
 # ---------------------------------------------------------------------------

@@ -26,9 +26,9 @@ show it once before first use.
 
 | Path | Contents |
 |---|---|
-| `nodes/forestry/` | Forestry analysis nodes: Area-Based Approach, Canopy Gaps, Height Strata (experimental, EULA) |
+| `nodes/forestry/` | Forestry analysis nodes: Area-Based Approach, Canopy Gaps, Height Strata, Treetops, Tree Crowns (experimental, EULA) |
 | `nodes/openmeteo/` | Open-Meteo weather query by survey location |
-| `locales/` | Language packs (Spanish, Russian, Italian, Brazilian Portuguese) and the core string snapshot used by the tests |
+| `locales/` | Language packs (Spanish, Russian, Italian, Brazilian Portuguese, Chinese, Hindi, Arabic, French, Bengali) and the core string snapshot used by the tests |
 | `tests/` | Headless test suite for the packs and the nodes |
 
 ## Development

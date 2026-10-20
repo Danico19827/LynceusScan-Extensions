@@ -27,9 +27,9 @@ una EULA la muestran una vez antes del primer uso.
 
 | Ruta | Contenido |
 |---|---|
-| `nodes/forestry/` | Nodos de análisis forestal: Area-Based Approach, Canopy Gaps, Height Strata (experimentales, EULA) |
+| `nodes/forestry/` | Nodos de análisis forestal: Area-Based Approach, Canopy Gaps, Height Strata, Treetops, Tree Crowns (experimentales, EULA) |
 | `nodes/openmeteo/` | Consulta meteorológica a Open-Meteo según la ubicación del levantamiento |
-| `locales/` | Packs de idioma (español, ruso, italiano, portugués brasileño) y el snapshot de strings del core que usan los tests |
+| `locales/` | Packs de idioma (español, ruso, italiano, portugués brasileño, chino, hindi, árabe, francés, bengalí) y el snapshot de strings del core que usan los tests |
 | `tests/` | Suite headless de los packs y los nodos |
 
 ## Desarrollo
