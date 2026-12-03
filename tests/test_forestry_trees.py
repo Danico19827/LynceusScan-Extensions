@@ -202,5 +202,73 @@ class PitFreeNodataTests(unittest.TestCase):
         self.assertTrue(bool((out[:5, :] == -9999.0).all()))
 
 
+class WindowedForestryBudgetTests(unittest.TestCase):
+    def test_treetops_gaps_crowns_run_windowed_under_tight_budget(self) -> None:
+        import geopandas as gpd
+        import rasterio
+        from rasterio.transform import from_origin
+
+        gaps_path = _find_node("forestry", "canopy_gaps")
+        if not (TREETOPS_PATH and CROWNS_PATH and gaps_path):
+            self.skipTest("forestry nodes not found")
+        canopy_gaps_mod = _load(gaps_path, "canopy_gaps_win")
+        crowns_mod = _load(CROWNS_PATH, "crown_delineation_win")
+        treetops_mod = _load(TREETOPS_PATH, "treetops_win")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chm_path = root / "chm.tif"
+            arr = np.full((60, 60), 10.0, dtype=np.float32)
+            # 3 separated cones
+            for r, c, h in ((15, 15, 22.0), (15, 45, 20.0), (45, 30, 24.0)):
+                yy, xx = np.ogrid[:60, :60]
+                d = np.sqrt((yy - r) ** 2 + (xx - c) ** 2)
+                arr = np.maximum(arr, (h - d * 1.5).astype(np.float32))
+            # 1 canopy gap (below 2.0 m)
+            arr[40:50, 5:15] = 0.5
+            with rasterio.open(
+                chm_path,
+                "w",
+                driver="GTiff",
+                height=60,
+                width=60,
+                count=1,
+                dtype="float32",
+                nodata=-9999.0,
+                crs="EPSG:32610",
+                transform=from_origin(500000.0, 7500000.0, 1.0, 1.0),
+            ) as dst:
+                dst.write(arr, 1)
+
+            # Force windowed mode by passing a tiny per-worker budget (1024 bytes)
+            ctx_base = {
+                "session_dir": str(root / "out"),
+                "chm_mosaic_path": str(chm_path),
+                "crs": "EPSG:32610",
+                "_raster_grid_memory_budget_bytes": 1024,
+            }
+            tt_fn = getattr(treetops_mod, treetops_mod.PROCESSING_SPECS["barrier_task"])
+            tt_res = tt_fn(dict(ctx_base, min_height_m=12.0))
+            self.assertIn("file", tt_res)
+            tt_gdf = gpd.read_file(tt_res["file"])
+            self.assertGreaterEqual(len(tt_gdf), 3)
+
+            gap_fn = getattr(canopy_gaps_mod, canopy_gaps_mod.PROCESSING_SPECS["barrier_task"])
+            gap_res = gap_fn(
+                dict(ctx_base, height_threshold=2.0, min_gap_area_m2=10.0)
+            )
+            self.assertIn("file", gap_res)
+            gap_gdf = gpd.read_file(gap_res["file"])
+            self.assertEqual(len(gap_gdf), 1)
+
+            cr_fn = getattr(crowns_mod, crowns_mod.PROCESSING_SPECS["barrier_task"])
+            cr_res = cr_fn(
+                dict(ctx_base, vector_path=tt_res["file"], min_height_m=12.0)
+            )
+            self.assertIn("file", cr_res)
+            cr_gdf = gpd.read_file(cr_res["file"])
+            self.assertGreaterEqual(len(cr_gdf), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

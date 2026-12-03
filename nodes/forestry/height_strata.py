@@ -11,12 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lynceus.nodes.ports import PortType
+from lynceus.nodes.ports import PortDef, PortType
 
 NODE_ID = "forestry.height_strata"
 NODE_NAME = "Height Strata"
-NODE_CATEGORY = "Raster"
-NODE_SUBCATEGORY = "Analysis"
+NODE_CATEGORY = "Geospatial/Forestry"
 NODE_AUTHOR = "Taritolay, Nicolás Daniel"
 NODE_FOLDER = "forestry"
 NODE_LICENSE = "GPL-3.0-or-later"
@@ -39,27 +38,27 @@ NODE_DISCLAIMER = (
 )
 
 NODE_DESCRIPTION = (
-    "<b>Height Strata</b> -- Vertical Canopy Stratification<br><br>"
-    "Classifies each CHM pixel into one of six predefined vertical strata "
-    "based on height ranges.<br><br>"
-    "<b>Strata:</b> ground (0-0.5m), understory (0.5-2m), regrowth (2-5m), "
-    "intermediate (5-10m), upper canopy (10-20m), emergent (20-60m). "
-    "Outputs a categorical GeoTIFF and a per-stratum area summary CSV.<br><br>"
-    "<b>Tips:</b> Use this to visualize vertical forest structure and compare "
-    "stratum distribution across sites. The strata boundaries are fixed for "
-    "consistency across projects."
+    "<b>Height Strata</b> -- Classify Vertical Canopy Layers<br><br>"
+    "Categorizes every Canopy Height Model (CHM) pixel into vertical vegetation "
+    "layers (such as ground, understory, regrowth, intermediate, upper canopy, "
+    "and emergent) and reports the area of each stratum.<br><br>"
+    "<b>How it works:</b> Matches pixels against your height intervals and saves "
+    "both a color-coded class raster and a per-stratum area CSV table.<br><br>"
+    "<b>Tips:</b> Useful for studying forest vertical structure, wildlife habitat "
+    "tiers, or wildfire ladder fuels. Keep the six default forestry intervals or "
+    "customize them in <b>Height strata definitions</b>."
 )
 
-INPUTS = (PortType.CHM_MOSAIC,)
-OUTPUTS = (PortType.STRATA_RASTER, PortType.TABLE_CSV)
+INPUTS = (PortDef(PortType.RASTER, "CHM"),)
+OUTPUTS = (PortType.RASTER, PortType.TABLE)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_height_strata",
-    "input_ports": ("chm_mosaic",),
-    "output_ports": ("strata_raster", "table_csv"),
+    "input_ports": ("raster",),
+    "output_ports": ("raster", "table"),
     "output_files": {
-        "strata_raster": "height_strata.tif",
-        "table_csv": "height_strata_classes.csv",
+        "raster": "height_strata.tif",
+        "table": "height_strata_classes.csv",
     },
     "output_globs": ("height_strata.tif", "height_strata_classes.csv"),
     "qml": {
@@ -76,8 +75,9 @@ PROCESSING_SPECS = {
                 {"name": "upper_canopy", "min": 10.0, "max": 20.0},
                 {"name": "emergent", "min": 20.0, "max": 60.0},
             ],
-            "description": "List of strata as {name, min, max} dicts in meters.",
-            "impact": "Define custom vertical strata for your analysis. Each stratum covers [min, max) in meters. Pixels outside all defined strata become NODATA.",
+            "label": "Height strata definitions (JSON)",
+            "description": "Ordered list of height bands with name, min height (m), and max height (m).",
+            "impact": "Pixels in each [min, max) range receive that band's class; pixels outside every band stay empty.",
             "group": "Strata",
         },
         "min_area_ha": {
@@ -85,8 +85,9 @@ PROCESSING_SPECS = {
             "default": 0.0,
             "minimum": 0.0,
             "maximum": 100.0,
-            "description": "Minimum area (hectares) for a stratum to be reported.",
-            "impact": "Filters out tiny stratum patches in the summary table. Useful for removing noise. Set to 0 to report all strata regardless of size.",
+            "label": "Minimum stratum area to report (ha)",
+            "description": "Minimum total area in hectares required for a stratum to appear in the summary CSV table.",
+            "impact": "Leave at 0 to report every stratum regardless of area, or raise to hide rare trace bands.",
             "group": "Output",
         },
     },
@@ -166,63 +167,92 @@ def barrier_height_strata(ctx: dict) -> dict:
 
     import numpy as np
     import rasterio
+    from rasterio.windows import Window
 
     from lynceus.processing import provenance
 
     prov_doc = provenance.build_provenance(ctx, "height_strata.tif")
     session = Path(ctx["session_dir"])
-    chm_path = Path(ctx.get("chm_mosaic_path", str(session / "chm_mosaic.tif")))
+    chm_path = Path(
+        ctx.get("chm_mosaic_path")
+        or ctx.get("in0_path")
+        or ctx.get("raster_path")
+        or str(session / "chm_mosaic.tif")
+    )
     if not chm_path.exists():
         raise RuntimeError("Height Strata requires a CHM mosaic upstream")
 
     strata_config = ctx.get("strata_config") or get_config_defaults()["strata_config"]
     min_area_ha = float(ctx.get("min_area_ha", 0.0))
 
-    with rasterio.open(str(chm_path)) as src:
-        chm = src.read(1).astype(np.float32)
-        transform = src.transform
-        crs = src.crs
-        nodata = src.nodata
-        rows, cols = chm.shape
-
-    valid = np.isfinite(chm)
-    if nodata is not None:
-        valid &= chm != nodata
-    valid &= chm >= 0.0  # Negative heights do not belong to a stratum.
-
-    strata = np.full(chm.shape, STRATA_NODATA, dtype=np.int32)
-    for idx, stratum in enumerate(strata_config):
-        lo = float(stratum.get("min", 0.0))
-        hi = float(stratum.get("max", lo + 1.0))
-        mask = valid & (chm >= lo) & (chm < hi)
-        strata[mask] = idx
-
-    out_path = session / "height_strata.tif"
-    with rasterio.open(
-        str(out_path),
-        "w",
-        driver="GTiff",
-        height=rows,
-        width=cols,
-        count=1,
-        dtype="int32",
-        crs=crs,
-        transform=transform,
-        nodata=STRATA_NODATA,
-        compress="lzw",
-    ) as dst:
-        dst.write(strata, 1)
-    provenance.embed_tiff_tags(out_path, prov_doc)
-
-    pixel_area_m2 = abs(transform.a * transform.e)
-    n_valid = int(valid.sum())
-    total_ha = 0.0
-    table = []
+    bounds: list[tuple[str, float, float]] = []
     for idx, stratum in enumerate(strata_config):
         name = str(stratum.get("name", f"stratum_{idx}"))
         lo = float(stratum.get("min", 0.0))
         hi = float(stratum.get("max", lo + 1.0))
-        count = int((strata == idx).sum())
+        bounds.append((name, lo, hi))
+
+    out_path = session / "height_strata.tif"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    chunk_size = 2048
+    n_valid = 0
+    counts = np.zeros(len(bounds), dtype=np.int64)
+
+    with rasterio.open(str(chm_path)) as src:
+        transform = src.transform
+        crs = src.crs
+        nodata = src.nodata
+        rows, cols = src.height, src.width
+
+        profile = {
+            "driver": "GTiff",
+            "height": rows,
+            "width": cols,
+            "count": 1,
+            "dtype": "int32",
+            "crs": crs,
+            "transform": transform,
+            "nodata": STRATA_NODATA,
+            "compress": "lzw",
+        }
+        if rows >= 256 and cols >= 256:
+            profile["tiled"] = True
+            profile["blockxsize"] = 256
+            profile["blockysize"] = 256
+
+        with rasterio.open(str(out_path), "w", **profile) as dst:
+            for r0 in range(0, rows, chunk_size):
+                h = min(chunk_size, rows - r0)
+                for c0 in range(0, cols, chunk_size):
+                    w = min(chunk_size, cols - c0)
+                    win = Window(c0, r0, w, h)
+                    chunk = src.read(1, window=win).astype(np.float32)
+                    valid = np.isfinite(chunk)
+                    if nodata is not None:
+                        valid &= chunk != nodata
+                    valid &= chunk >= 0.0  # Negative heights do not belong to a stratum.
+                    n_valid += int(valid.sum())
+
+                    strata_chunk = np.full(chunk.shape, STRATA_NODATA, dtype=np.int32)
+                    for idx, (_name, lo, hi) in enumerate(bounds):
+                        mask = valid & (chunk >= lo) & (chunk < hi)
+                        strata_chunk[mask] = idx
+                    dst.write(strata_chunk, 1, window=win)
+
+                    if bounds:
+                        matched = strata_chunk >= 0
+                        if matched.any():
+                            counts += np.bincount(
+                                strata_chunk[matched], minlength=len(bounds)
+                            )
+
+    provenance.embed_tiff_tags(out_path, prov_doc)
+
+    pixel_area_m2 = abs(transform.a * transform.e)
+    total_ha = 0.0
+    table = []
+    for idx, (name, lo, hi) in enumerate(bounds):
+        count = int(counts[idx])
         area_ha = count * pixel_area_m2 / 10000.0
         pct = (count / n_valid * 100.0) if n_valid > 0 else 0.0
         total_ha += area_ha

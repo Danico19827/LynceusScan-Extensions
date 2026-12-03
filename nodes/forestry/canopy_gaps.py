@@ -11,12 +11,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lynceus.nodes.ports import PortType
+from lynceus.nodes.ports import PortDef, PortType
 
 NODE_ID = "forestry.canopy_gaps"
 NODE_NAME = "Canopy Gaps"
-NODE_CATEGORY = "Raster"
-NODE_SUBCATEGORY = "Analysis"
+NODE_CATEGORY = "Geospatial/Forestry"
 NODE_AUTHOR = "Taritolay, Nicolás Daniel"
 NODE_FOLDER = "forestry"
 NODE_LICENSE = "GPL-3.0-or-later"
@@ -39,30 +38,30 @@ NODE_DISCLAIMER = (
 )
 
 NODE_DESCRIPTION = (
-    "<b>Canopy Gaps</b> -- Gap Detection from CHM<br><br>"
-    "Identifies open areas within the forest canopy by thresholding the CHM "
-    "and extracting connected components as gap polygons.<br><br>"
-    "<b>Process:</b> Pixels with height below <i>height_threshold</i> are labeled "
-    "as gaps. Connected gap pixels are grouped into polygons, filtered by area "
-    "limits, and optionally simplified. Results include a GeoPackage of gap "
-    "polygons and a summary CSV with gap density statistics.<br><br>"
-    "<b>Tips:</b> For dense forests, use a lower <i>height_threshold</i> (1-2m) "
-    "to detect small gaps. For open woodlands, increase it (3-5m). "
-    "Adjust <i>min_gap_area</i> to filter out noise from individual bare pixels."
+    "<b>Canopy Gaps</b> -- Detect Forest Openings from CHM<br><br>"
+    "Identifies open areas within the forest canopy where vegetation height drops "
+    "below a chosen threshold, producing gap polygons and summary statistics.<br><br>"
+    "<b>How it works:</b> Finds connected pixels shorter than <b>Max canopy gap "
+    "height</b>, removes openings outside your size or width limits, and writes "
+    "both a GeoPackage map layer and a CSV table.<br><br>"
+    "<b>Tips:</b> Use a low cutoff (1-2 m) in tall dense stands or 3-5 m in open "
+    "woodlands. Enable <b>Smooth CHM</b> on very fine-resolution CHMs to prevent "
+    "isolated single-pixel noise from breaking up real gaps."
 )
 
-INPUTS = (PortType.CHM_MOSAIC,)
-OUTPUTS = (PortType.VECTOR, PortType.TABLE_CSV)
+INPUTS = (PortDef(PortType.RASTER, "CHM"),)
+OUTPUTS = (PortType.VECTOR, PortType.TABLE)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_canopy_gaps",
-    "input_ports": ("chm_mosaic",),
-    "output_ports": ("vector", "table_csv"),
+    "input_ports": ("raster",),
+    "output_ports": ("vector", "table"),
     "output_files": {
         "vector": "canopy_gaps.gpkg",
-        "table_csv": "canopy_gaps_stats.csv",
+        "table": "canopy_gaps_stats.csv",
     },
     "output_globs": ("canopy_gaps.gpkg", "canopy_gaps.csv", "canopy_gaps_stats.csv"),
+    "memory_factor": 24,
     "qml": {
         "canopy_gaps.gpkg": {
             "field": "area_m2",
@@ -82,8 +81,9 @@ PROCESSING_SPECS = {
             "default": 2.0,
             "minimum": 0.0,
             "maximum": 30.0,
-            "description": "Maximum CHM height (meters) to consider a pixel as gap.",
-            "impact": "Lower values detect only very open areas (ground-level gaps). Higher values include understory-level gaps and forest edges in the detection.",
+            "label": "Max canopy gap height (m)",
+            "description": "Maximum CHM height in meters considered part of an open forest gap.",
+            "impact": "Lower values detect only clear ground openings; higher values capture larger partial gaps and low regeneration.",
             "group": "Detection",
         },
         "min_gap_area_m2": {
@@ -91,8 +91,9 @@ PROCESSING_SPECS = {
             "default": 10.0,
             "minimum": 0.0,
             "maximum": 10000.0,
-            "description": "Minimum gap area (m2) to include in output.",
-            "impact": "Filters out tiny isolated gap pixels. Increase to focus on ecologically significant gaps.",
+            "label": "Minimum gap area (m2)",
+            "description": "Smallest gap area in square meters kept in the output.",
+            "impact": "Filters out tiny between-branch spaces and single-pixel artifacts so only meaningful openings remain.",
             "group": "Filtering",
         },
         "max_gap_area_m2": {
@@ -100,8 +101,9 @@ PROCESSING_SPECS = {
             "default": 10000.0,
             "minimum": 0.0,
             "maximum": 1000000.0,
-            "description": "Maximum gap area (m2) to include in output.",
-            "impact": "Excludes very large open areas (clearings, edges) that may not represent true canopy gaps.",
+            "label": "Maximum gap area (m2)",
+            "description": "Largest gap area in square meters kept in the output.",
+            "impact": "Excludes vast open clearings, fields, or edges outside the forest stand.",
             "group": "Filtering",
         },
         "simplify_tolerance": {
@@ -109,24 +111,29 @@ PROCESSING_SPECS = {
             "default": 0.5,
             "minimum": 0.0,
             "maximum": 10.0,
-            "description": "Polygon simplification tolerance (meters).",
-            "impact": "Smooths jagged gap boundaries. Higher values produce simpler polygons but lose edge detail. Set to 0 to keep pixel-exact boundaries.",
+            "label": "Polygon smoothing tolerance (m)",
+            "description": "Smooths jagged raster-edge corners up to this distance in meters (0 keeps exact pixel borders).",
+            "impact": "Produces cleaner polygons and smaller GIS files with minimal change to gap area.",
             "group": "Output",
+            "advanced": True,
         },
         "min_gap_width_m": {
             "type": "float",
             "default": 0.0,
             "minimum": 0.0,
             "maximum": 50.0,
-            "description": "Minimum width (meters) of a gap to be included.",
-            "impact": "Filters out thin gaps that may be artifacts of narrow trails or single-pixel noise. The width is estimated from the minimum bounding box of each polygon. Set to 0 to disable.",
+            "label": "Minimum gap width (m, 0 = off)",
+            "description": "Minimum bounding width in meters required to keep an elongated gap.",
+            "impact": "Helps remove long narrow artifacts along forest roads or scan seams (0 disables width filtering).",
             "group": "Filtering",
+            "advanced": True,
         },
         "smooth_chm": {
             "type": "bool",
             "default": False,
-            "description": "Apply Gaussian smoothing to the CHM before gap detection.",
-            "impact": "Reduces noise that creates small spurious gaps. Recommended for high-resolution CHMs (sub-meter). Increases processing time.",
+            "label": "Smooth CHM before gap detection",
+            "description": "Gently blurs tiny height speckles in the CHM before identifying gaps.",
+            "impact": "Recommended for high-resolution sub-meter CHMs to keep true gaps connected instead of fragmented.",
             "group": "Preprocessing",
         },
     },
@@ -153,7 +160,12 @@ def barrier_canopy_gaps(ctx: dict) -> dict:
 
     prov_doc = provenance.build_provenance(ctx, "canopy_gaps.gpkg")
     session = Path(ctx["session_dir"])
-    chm_path = Path(ctx.get("chm_mosaic_path", str(session / "chm_mosaic.tif")))
+    chm_path = Path(
+        ctx.get("chm_mosaic_path")
+        or ctx.get("in0_path")
+        or ctx.get("raster_path")
+        or str(session / "chm_mosaic.tif")
+    )
     if not chm_path.exists():
         raise RuntimeError("Canopy Gaps requires a CHM mosaic upstream")
 
@@ -164,41 +176,27 @@ def barrier_canopy_gaps(ctx: dict) -> dict:
     min_gap_width_m = float(ctx.get("min_gap_width_m", 0.0))
     smooth_chm = bool(ctx.get("smooth_chm", False))
 
-    with rasterio.open(str(chm_path)) as src:
-        chm = src.read(1).astype(np.float32)
-        transform = src.transform
-        crs = src.crs
-        nodata = src.nodata
-        rows, cols = chm.shape
-
-    if smooth_chm:
-        from lynceus.processing.raster import smooth_nodata
-
-        chm = smooth_nodata(chm, sigma=0.5, nodata=nodata if nodata is not None else -9999.0)
-
-    valid = np.isfinite(chm)
-    if nodata is not None:
-        valid &= chm != nodata
-    gap_mask = valid & (chm <= height_threshold)
-
-    labeled, n_components = label(gap_mask)
+    budget_raw = (
+        ctx["_raster_grid_memory_budget_bytes"]
+        if ctx.get("_raster_grid_memory_budget_bytes") is not None
+        else ctx.get("memory_budget_bytes")
+    )
+    try:
+        budget_bytes = int(budget_raw or 0)
+    except (TypeError, ValueError):
+        budget_bytes = 0
 
     geometries: list = []
     records: list[dict] = []
-    for geom_dict, label_val in rio_shapes(
-        labeled.astype(np.uint32), mask=gap_mask, transform=transform
-    ):
-        if label_val == 0:
-            continue
-        poly = shape(geom_dict)
+
+    def _emit_gap_poly(poly) -> None:
         area_m2 = poly.area
         if area_m2 < min_gap_area_m2 or area_m2 > max_gap_area_m2:
-            continue
+            return
         if min_gap_width_m > 0:
             minx, miny, maxx, maxy = poly.bounds
-            width = min(maxx - minx, maxy - miny)
-            if width < min_gap_width_m:
-                continue
+            if min(maxx - minx, maxy - miny) < min_gap_width_m:
+                return
         if simplify_tolerance > 0:
             poly = poly.simplify(simplify_tolerance, preserve_topology=True)
         if poly.is_valid and not poly.is_empty:
@@ -214,6 +212,132 @@ def barrier_canopy_gaps(ctx: dict) -> dict:
             )
             geometries.append(poly)
 
+    with rasterio.open(str(chm_path)) as src:
+        transform = src.transform
+        crs = src.crs
+        nodata = src.nodata
+        rows, cols = int(src.height), int(src.width)
+        pixel_area_m2 = abs(float(transform.a * transform.e))
+        copies = 24
+        full_need = rows * cols * 4 * copies
+
+        if budget_bytes <= 0 or full_need <= budget_bytes:
+            chm = src.read(1).astype(np.float32)
+            if smooth_chm:
+                from lynceus.processing.raster import smooth_nodata
+
+                chm = smooth_nodata(
+                    chm, sigma=0.5, nodata=nodata if nodata is not None else -9999.0
+                )
+            valid = np.isfinite(chm)
+            if nodata is not None:
+                valid &= chm != nodata
+            gap_mask = valid & (chm <= height_threshold)
+            labeled, n_labels = label(gap_mask)
+            if n_labels > 0:
+                counts = np.bincount(labeled.ravel(), minlength=n_labels + 1)
+                area_est = counts * pixel_area_m2
+                keep_lut = (area_est >= min_gap_area_m2 * 0.999) & (
+                    area_est <= max_gap_area_m2 * 1.001
+                )
+                keep_lut[0] = False
+                keep_mask = keep_lut[labeled]
+                if keep_mask.any():
+                    for geom_dict, label_val in rio_shapes(
+                        labeled.astype(np.uint32), mask=keep_mask, transform=transform
+                    ):
+                        if label_val == 0:
+                            continue
+                        _emit_gap_poly(shape(geom_dict))
+        else:
+            import math
+            from rasterio.windows import Window
+            from shapely.ops import unary_union
+
+            side = max(
+                512,
+                min(
+                    2048,
+                    (int(math.isqrt(max(1, budget_bytes // (4 * copies)))) // 256)
+                    * 256,
+                ),
+            )
+            halo = 4 if smooth_chm else 0
+            border_polys: list = []
+            for r0 in range(0, rows, side):
+                r1 = min(rows, r0 + side)
+                pr0 = max(0, r0 - halo)
+                pr1 = min(rows, r1 + halo)
+                for c0 in range(0, cols, side):
+                    c1 = min(cols, c0 + side)
+                    pc0 = max(0, c0 - halo)
+                    pc1 = min(cols, c1 + halo)
+                    p_win = Window(pc0, pr0, pc1 - pc0, pr1 - pr0)
+                    sub = src.read(1, window=p_win).astype(np.float32)
+                    if smooth_chm:
+                        from lynceus.processing.raster import smooth_nodata
+
+                        sub = smooth_nodata(
+                            sub,
+                            sigma=0.5,
+                            nodata=nodata if nodata is not None else -9999.0,
+                        )
+                    core = sub[r0 - pr0 : r1 - pr0, c0 - pc0 : c1 - pc0]
+                    valid = np.isfinite(core)
+                    if nodata is not None:
+                        valid &= core != nodata
+                    gap_mask = valid & (core <= height_threshold)
+                    labeled, n_labels = label(gap_mask)
+                    if n_labels <= 0:
+                        continue
+
+                    touch_lut = np.zeros(n_labels + 1, dtype=bool)
+                    if r0 > 0:
+                        touch_lut[labeled[0, :]] = True
+                    if r1 < rows:
+                        touch_lut[labeled[-1, :]] = True
+                    if c0 > 0:
+                        touch_lut[labeled[:, 0]] = True
+                    if c1 < cols:
+                        touch_lut[labeled[:, -1]] = True
+                    touch_lut[0] = False
+
+                    counts = np.bincount(labeled.ravel(), minlength=n_labels + 1)
+                    area_est = counts * pixel_area_m2
+                    interior_lut = (
+                        (~touch_lut)
+                        & (area_est >= min_gap_area_m2 * 0.999)
+                        & (area_est <= max_gap_area_m2 * 1.001)
+                    )
+                    interior_lut[0] = False
+                    keep_lut = interior_lut | touch_lut
+                    keep_mask = keep_lut[labeled]
+                    if not keep_mask.any():
+                        continue
+                    core_tf = src.window_transform(Window(c0, r0, c1 - c0, r1 - r0))
+                    for geom_dict, label_val in rio_shapes(
+                        labeled.astype(np.uint32), mask=keep_mask, transform=core_tf
+                    ):
+                        lv = int(label_val)
+                        if lv <= 0:
+                            continue
+                        poly = shape(geom_dict)
+                        if touch_lut[lv]:
+                            border_polys.append(poly)
+                        else:
+                            _emit_gap_poly(poly)
+
+            if border_polys:
+                merged = unary_union(border_polys)
+                geoms = (
+                    list(merged.geoms)
+                    if hasattr(merged, "geoms")
+                    else [merged]
+                )
+                for poly in geoms:
+                    _emit_gap_poly(poly)
+
+    session.mkdir(parents=True, exist_ok=True)
     gpkg_path = session / "canopy_gaps.gpkg"
     if geometries:
         import geopandas as gpd
@@ -224,7 +348,6 @@ def barrier_canopy_gaps(ctx: dict) -> dict:
     else:
         gpkg_path = None
 
-    pixel_area_m2 = abs(transform.a * transform.e)
     total_gaps = len(records)
     if total_gaps:
         areas = [r["area_m2"] for r in records]

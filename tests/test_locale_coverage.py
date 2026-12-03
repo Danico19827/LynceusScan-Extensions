@@ -21,13 +21,48 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-LANGS = ("es", "ru", "it", "pt-BR", "zh", "hi", "ar", "fr", "bn")
+LANGS = (
+    "es",
+    "ru",
+    "it",
+    "pt-BR",
+    "zh",
+    "hi",
+    "ar",
+    "fr",
+    "bn",
+    "de",
+    "id",
+    "ja",
+    "ko",
+    "pl",
+)
 
 ALLOW_IDENTICAL = {
     "LiDAR", "CHM", "DSM", "DTM", "CHM A", "CHM B", "LAZ", "LAS",
     "NODATA", "GeoPackage", "GeoTIFF", "CSV", "JSON", "LAI", "PMF",
     "CSF", "SMRF", "MCC", "ATIN", "NDVI", "NDRE", "GNDVI", "SAVI", "VARI", "GLI",
+    "EVI", "NDWI", "NDMI", "NBR", "NDBI",
+    "Element 84 Earth Search (AWS)", "Microsoft Planetary Computer",
+    "Sentinel-2 SCL", "Landsat C2 QA_PIXEL",
+    "Sentinel-2 L2A (10 m)", "Landsat C2 L2 (30 m)",
+    "Copernicus DEM GLO-30 (30 m)", "RGB + NIR (+ QA)",
     "QGIS", "CRS", "EPSG", "WGS84", "ASPRS", "GPKG", "RGB", "EULA",
+    "UTF-8", "Windows-1252",
+    "GeoPackage (.gpkg)", "GeoJSON (.geojson)", "ESRI Shapefile (.shp)",
+    "FlatGeobuf (.fgb)", "AutoCAD DXF (.dxf)", "CAD (DXF)",
+    "Lanczos", "IDW", "RBF", "ISOXML", "TWI", "GCPs",
+    "HLS Landsat (30 m)", "HLS Sentinel-2 (30 m)",
+    "CSV (.csv)", "Excel (.xlsx)", "Parquet (.parquet)",
+    "ASCII XYZ", "ASCII XYZ (.xyz)", "Log10(area_m2 + 1)",
+    "1.0.0", "1.1.1", "AOI", "QA", "CACHE",
+    "Cloud Optimized GeoTIFF (.tif)", "Esri ASCII Grid (.asc)",
+    "Esri FileGDB (.gdb)", "Float 0-1 -> 0-65535", "8-bit (0-255 -> 0-65535)",
+    "GPS Exchange GPX (.gpx)", "GeoParquet (.parquet)",
+    "Google Earth KMZ (.kmz)", "KML (.kml)",
+    "Landsat Collection 2 (QA_PIXEL)", "Leave-One-Out (LOO)",
+    "OGC API - Features (REST GeoJSON)", "VRA Shapefile + ISOXML (.zip)",
+    "{dx} × {dy} m ({ha} ha)",
     "Color", "Copyright", "Inspector", "General", "Backend",
     "x {x}  y {y}", "{size} ({p}%)",
     "json", "csv", "sor", "ror", "SOR", "ROR",
@@ -66,18 +101,45 @@ ALLOW_PER_LANG = {
     "hi": set(),
     "ar": set(),
     "bn": set(),
+    "de": set(),
+    "id": set(),
+    "ja": set(),
+    "ko": set(),
+    "pl": set(),
 }
 
 ALLOW_SAME_SPELLING = {
-    "es": {"General"},
+    "es": {"General", "Terminal", "percentiles", "sensor", "{dx} × {dy} m ({ha} ha)"},
     "ru": set(),
-    "it": set(),
-    "pt-BR": set(),
+    "it": {"Raster A", "Raster B", "Terminal", "Volume", "{dx} × {dy} m ({ha} ha)"},
+    "pt-BR": {"Bilinear", "Raster A", "Raster B", "Terminal", "Volume", "sensor", "{dx} × {dy} m ({ha} ha)"},
     "zh": set(),
     "hi": set(),
     "ar": set(),
-    "fr": set(),
+    "fr": {"Axes", "Contours", "Indices", "Plan", "Projection", "Raster A", "Raster B", "Style", "Terminal", "Volume", "Zones", "collection", "format", "{dx} × {dy} m ({ha} ha)"},
     "bn": set(),
+    "de": {
+        "Auto-Layout", "Band Stack & Split", "Clustering", "Details",
+        "Dominant: {name} ({pct}%)", "Flags", "Index", "Interpolation", "Join",
+        "Layer 1", "Layer 2", "Layer A", "Layer B", "Linear", "Mesh",
+        "Multipart <-> Singlepart", "NDRE -- Chlorophyll (NIR / Red Edge)",
+        "Name", "Operation", "Operator", "Optional", "Pause", "Raster",
+        "Raster A", "Raster B", "Regex", "Repository", "Resampling", "Schema",
+        "Segment {k}/{n}", "Simulation", "Strata", "Tags", "Terminal", "Top-N",
+        "Translation", "Vegetation", "Version", "Viewer", "Voxel",
+        "max {v}", "min {v}", "optional",
+    },
+    "id": {
+        "Buffer", "Data", "Gaussian", "Model:", "Operator", "Raster",
+        "Raster A", "Raster B", "Regex", "Tab", "Target", "Temporal",
+        "Terminal", "Volume",
+    },
+    "ja": set(),
+    "ko": set(),
+    "pl": {
+        "(minimum)", "Model:", "Operator", "Raster", "Raster A", "Raster B",
+        "Regex", "Resampling", "Segment {k}/{n}", "Terminal", "Top-N", "min {v}",
+    },
 }
 
 
@@ -161,7 +223,8 @@ class CoverageTests(unittest.TestCase):
 
     def test_catalog_parity(self) -> None:
         keys = [set(cat) for cat in self.catalogs.values()]
-        for lang, keyset in zip(LANGS, keys):
+        # keys is built from the same catalogs mapping as LANGS.
+        for lang, keyset in zip(LANGS, keys, strict=True):
             self.assertEqual(keys[0], keyset, f"es/{lang} key mismatch")
 
     def test_placeholders_survive_translation(self) -> None:

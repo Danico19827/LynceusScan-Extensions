@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lynceus.nodes.ports import PortType
+from lynceus.nodes.ports import PortDef, PortType
 
 NODE_ID = "forestry.treetops"
 NODE_NAME = "Treetops"
-NODE_CATEGORY = "Raster"
-NODE_SUBCATEGORY = "Analysis"
+NODE_CATEGORY = "Geospatial/Forestry"
 NODE_AUTHOR = "Taritolay, Nicolás Daniel"
 NODE_FOLDER = "forestry"
 NODE_LICENSE = "GPL-3.0-or-later"
@@ -38,30 +37,31 @@ NODE_DISCLAIMER = (
 )
 
 NODE_DESCRIPTION = (
-    "<b>Treetops</b> -- Individual Tree Detection from CHM<br><br>"
-    "Finds treetops as local maxima of the canopy height model with a "
-    "height-variable window (taller trees get wider windows), after "
-    "Gaussian smoothing. Each plateau counts once, at its centroid.<br><br>"
-    "<b>Process:</b> The CHM is smoothed, heights are banded every 2 m, "
-    "and each band takes local maxima with its own window from the crown "
-    "factor. Maxima below the minimum height are ignored.<br><br>"
-    "<b>Tips:</b> Feed it a pit-free CHM (Generate CHM with pit_free on) "
-    "to avoid false tops in pits. Raise the crown factor to merge "
-    "neighboring crowns, lower it to split them (risk of over-counting)."
+    "<b>Treetops</b> -- Detect Individual Trees from CHM<br><br>"
+    "Finds individual treetops as local height peaks across the Canopy Height "
+    "Model (CHM), automatically using wider search windows for taller trees "
+    "and exporting point features plus a height summary table.<br><br>"
+    "<b>How it works:</b> Gently smooths the CHM to suppress canopy pits, scans "
+    "for highest peaks within a tree-height-scaled crown neighborhood, and "
+    "ignores vegetation below <b>Minimum tree height</b>.<br><br>"
+    "<b>Tips:</b> Feed it a pit-free CHM for cleaner counts without double "
+    "detections. Raise <b>Crown width-to-height ratio</b> to merge split tops "
+    "on wide broadleaves, or lower it for tightly packed plantations."
 )
 
-INPUTS = (PortType.CHM_MOSAIC,)
-OUTPUTS = (PortType.VECTOR, PortType.TABLE_CSV)
+INPUTS = (PortDef(PortType.RASTER, "CHM"),)
+OUTPUTS = (PortType.VECTOR, PortType.TABLE)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_treetops",
-    "input_ports": ("chm_mosaic",),
-    "output_ports": ("vector", "table_csv"),
+    "input_ports": ("raster",),
+    "output_ports": ("vector", "table"),
     "output_files": {
         "vector": "treetops.gpkg",
-        "table_csv": "treetops_stats.csv",
+        "table": "treetops_stats.csv",
     },
     "output_globs": ("treetops.gpkg", "treetops_stats.csv"),
+    "memory_factor": 28,
     "qml": {
         "treetops.gpkg": {
             "field": "height_m",
@@ -81,8 +81,9 @@ PROCESSING_SPECS = {
             "default": 2.0,
             "minimum": 0.0,
             "maximum": 30.0,
-            "description": "Minimum CHM height (meters) to process.",
-            "impact": "Below this nothing is a tree: raise to ignore shrubs and regeneration.",
+            "label": "Minimum tree height (m)",
+            "description": "Minimum CHM height in meters required to count a peak as a tree.",
+            "impact": "Raise to skip shrubs, stumps, and low understory regeneration.",
             "group": "Detection",
         },
         "crown_factor": {
@@ -90,8 +91,9 @@ PROCESSING_SPECS = {
             "default": 0.6,
             "minimum": 0.2,
             "maximum": 1.5,
-            "description": "Crown diameter as a fraction of tree height for the detection window.",
-            "impact": "Wider windows merge neighboring crowns (fewer, bigger trees); narrower windows split crowns (more, smaller trees, risk of over-counting). 0.6 follows the forestry literature.",
+            "label": "Crown width-to-height ratio",
+            "description": "Expected crown width as a fraction of tree height used to size the peak search window.",
+            "impact": "Larger values merge nearby peaks into fewer wide crowns; smaller values detect more closely spaced trees (0.6 suits typical stands).",
             "group": "Detection",
         },
         "smooth_sigma": {
@@ -99,8 +101,9 @@ PROCESSING_SPECS = {
             "default": 1.0,
             "minimum": 0.0,
             "maximum": 3.0,
-            "description": "Gaussian smoothing radius (cells) applied to the CHM first.",
-            "impact": "Suppresses pits and noise that split crowns. 0 disables; higher values merge close crowns.",
+            "label": "CHM smoothing radius (pixels)",
+            "description": "Gentle Gaussian blur radius in pixels applied before searching for treetop peaks (0 = no smoothing).",
+            "impact": "Prevents noisy foliage bumps from splitting one tree crown into multiple false tops; match this value in Tree Crowns.",
             "group": "Preprocessing",
         },
     },
@@ -119,7 +122,7 @@ def barrier_treetops(ctx: dict) -> dict:
 
     import numpy as np
     import rasterio
-    from scipy.ndimage import center_of_mass, label, maximum_filter
+    from scipy.ndimage import label, maximum_filter
 
     from lynceus.processing import provenance
 
@@ -127,8 +130,12 @@ def barrier_treetops(ctx: dict) -> dict:
     session = Path(ctx["session_dir"])
     # NOTE: Path("") normalizes to Path(".") which exists: test the raw
     # string first, and require a file.
-    chm_raw = ctx.get("chm_mosaic_path",
-                      str(session / "chm_mosaic.tif")) or ""
+    chm_raw = (
+        ctx.get("chm_mosaic_path")
+        or ctx.get("in0_path")
+        or ctx.get("raster_path")
+        or str(session / "chm_mosaic.tif")
+    ) or ""
     chm_path = Path(chm_raw)
     if not chm_raw or not chm_path.is_file():
         raise RuntimeError("Treetops requires a CHM mosaic upstream")
@@ -137,65 +144,183 @@ def barrier_treetops(ctx: dict) -> dict:
     crown_factor = float(ctx.get("crown_factor", 0.6))
     smooth_sigma = float(ctx.get("smooth_sigma", 1.0))
 
-    with rasterio.open(str(chm_path)) as src:
-        chm = src.read(1).astype(np.float32)
-        transform = src.transform
-        crs = src.crs
-        nodata = src.nodata
+    budget_raw = (
+        ctx["_raster_grid_memory_budget_bytes"]
+        if ctx.get("_raster_grid_memory_budget_bytes") is not None
+        else ctx.get("memory_budget_bytes")
+    )
+    try:
+        budget_bytes = int(budget_raw or 0)
+    except (TypeError, ValueError):
+        budget_bytes = 0
 
-    nodata = nodata if nodata is not None else -9999.0
-    valid = np.isfinite(chm) & (chm != nodata)
-    work = np.where(valid, chm, 0.0).astype(np.float32)
-    if smooth_sigma > 0:
-        from lynceus.processing.raster import smooth_nodata
+    def _detect_window_treetops(
+        chm_arr: np.ndarray,
+        win_transform,
+        nodata_val: float,
+        res_m: float,
+        row_offset: int = 0,
+        col_offset: int = 0,
+        core_bounds: tuple[int, int, int, int] | None = None,
+    ) -> list[tuple[dict, object]]:
+        win_valid = np.isfinite(chm_arr) & (chm_arr != nodata_val)
+        if not win_valid.any():
+            return []
+        if smooth_sigma > 0:
+            from lynceus.processing.raster import smooth_nodata
 
-        work = smooth_nodata(
-            np.where(valid, chm, nodata).astype(np.float32),
-            sigma=smooth_sigma, nodata=nodata,
-        )
-        work = np.where(valid, work, 0.0).astype(np.float32)
+            win_work = smooth_nodata(
+                np.where(win_valid, chm_arr, np.float32(nodata_val)),
+                sigma=smooth_sigma,
+                nodata=nodata_val,
+            )
+            win_work = np.where(win_valid, win_work, np.float32(0.0)).astype(
+                np.float32, copy=False
+            )
+        else:
+            win_work = np.where(win_valid, chm_arr, np.float32(0.0)).astype(
+                np.float32, copy=False
+            )
 
-    res = abs(float(transform.a))
-    if res <= 0:
-        raise RuntimeError("Treetops needs a CHM with positive resolution")
-    maxima = np.zeros_like(valid, dtype=bool)
-    top = float(work[valid].max(initial=0.0))
-    band = 2.0
-    lo = min_height
-    while lo <= top:
-        hi = lo + band
-        in_band = valid & (work >= lo) & (work < hi)
-        if in_band.any():
-            win = max(3, int(round(crown_factor * hi / res)) | 1)
-            local_max = maximum_filter(work, size=win) <= work + 1e-6
-            maxima |= in_band & local_max
-        lo = hi
+        w_rows, w_cols = chm_arr.shape
+        maxima = np.zeros_like(win_valid, dtype=bool)
+        top = float(win_work[win_valid].max(initial=0.0))
+        band = 2.0
+        pending_win: int | None = None
+        pending_mask: np.ndarray | None = None
 
-    labeled, n_labels = label(maxima)
-    points: list = []
-    records: list[dict] = []
-    for label_val in range(1, n_labels + 1):
-        cells = labeled == label_val
-        cy, cx = center_of_mass(cells)
-        col = int(round(float(cx)))
-        row = int(round(float(cy)))
-        col = min(max(col, 0), chm.shape[1] - 1)
-        row = min(max(row, 0), chm.shape[0] - 1)
-        height = float(chm[row, col]) if valid[row, col] else float(work[row, col])
-        east = float(transform.c + (col + 0.5) * transform.a)
-        north = float(transform.f + (row + 0.5) * transform.e)
-        records.append(
-            {
-                "tree_id": len(records) + 1,
-                "height_m": round(height, 2),
-                "win_m": round(
-                    max(3 * res, crown_factor * max(height, min_height)), 2),
-            }
-        )
+        def _flush_band(win_sz: int, band_mask: np.ndarray) -> None:
+            pad = win_sz // 2
+            r_idx, c_idx = np.nonzero(band_mask)
+            r0 = max(0, int(r_idx.min()) - pad)
+            r1 = min(w_rows, int(r_idx.max()) + 1 + pad)
+            c0 = max(0, int(c_idx.min()) - pad)
+            c1 = min(w_cols, int(c_idx.max()) + 1 + pad)
+            sub_work = win_work[r0:r1, c0:c1]
+            sub_local = maximum_filter(sub_work, size=win_sz) <= sub_work + 1e-6
+            maxima[r0:r1, c0:c1] |= band_mask[r0:r1, c0:c1] & sub_local
+
+        lo = min_height
+        while lo <= top:
+            hi = lo + band
+            in_band = win_valid & (win_work >= lo) & (win_work < hi)
+            if in_band.any():
+                win = max(3, int(round(crown_factor * hi / res_m)) | 1)
+                if win == pending_win and pending_mask is not None:
+                    pending_mask |= in_band
+                else:
+                    if pending_mask is not None and pending_win is not None:
+                        _flush_band(pending_win, pending_mask)
+                    pending_win = win
+                    pending_mask = in_band
+            lo = hi
+        if pending_mask is not None and pending_win is not None:
+            _flush_band(pending_win, pending_mask)
+
+        labeled, n_labels = label(maxima)
+        if n_labels <= 0:
+            return []
         from shapely.geometry import Point
 
-        points.append(Point(east, north))
+        nz_r, nz_c = np.nonzero(labeled)
+        lbls = labeled[nz_r, nz_c]
+        counts = np.bincount(lbls, minlength=n_labels + 1)
+        sum_r = np.bincount(lbls, weights=nz_r, minlength=n_labels + 1)
+        sum_c = np.bincount(lbls, weights=nz_c, minlength=n_labels + 1)
+        max_row = w_rows - 1
+        max_col = w_cols - 1
+        found: list[tuple[dict, object]] = []
+        for label_val in range(1, n_labels + 1):
+            cnt = int(counts[label_val])
+            if cnt <= 0:
+                continue
+            cy = float(sum_r[label_val]) / cnt
+            cx = float(sum_c[label_val]) / cnt
+            row = min(max(int(round(cy)), 0), max_row)
+            col = min(max(int(round(cx)), 0), max_col)
+            g_row = row_offset + row
+            g_col = col_offset + col
+            if core_bounds is not None:
+                cr0, cr1, cc0, cc1 = core_bounds
+                if not (cr0 <= g_row < cr1 and cc0 <= g_col < cc1):
+                    continue
+            height = (
+                float(chm_arr[row, col])
+                if win_valid[row, col]
+                else float(win_work[row, col])
+            )
+            east = float(win_transform.c + (col + 0.5) * win_transform.a)
+            north = float(win_transform.f + (row + 0.5) * win_transform.e)
+            rec = {
+                "height_m": round(height, 2),
+                "win_m": round(
+                    max(3 * res_m, crown_factor * max(height, min_height)), 2
+                ),
+            }
+            found.append((rec, Point(east, north)))
+        return found
 
+    points: list = []
+    records: list[dict] = []
+    with rasterio.open(str(chm_path)) as src:
+        transform = src.transform
+        crs = src.crs
+        nodata = src.nodata if src.nodata is not None else -9999.0
+        rows, cols = int(src.height), int(src.width)
+        res = abs(float(transform.a))
+        if res <= 0:
+            raise RuntimeError("Treetops needs a CHM with positive resolution")
+
+        copies = 28
+        full_need = rows * cols * 4 * copies
+        if budget_bytes <= 0 or full_need <= budget_bytes:
+            chm = src.read(1).astype(np.float32)
+            detected = _detect_window_treetops(chm, transform, nodata, res)
+        else:
+            import math
+            from rasterio.windows import Window
+
+            side = max(
+                512,
+                min(
+                    2048,
+                    (int(math.isqrt(max(1, budget_bytes // (4 * copies)))) // 256)
+                    * 256,
+                ),
+            )
+            halo = min(
+                256,
+                max(64, int(math.ceil(4.0 * smooth_sigma)) + 64),
+            )
+            detected = []
+            for r0 in range(0, rows, side):
+                r1 = min(rows, r0 + side)
+                pr0 = max(0, r0 - halo)
+                pr1 = min(rows, r1 + halo)
+                for c0 in range(0, cols, side):
+                    c1 = min(cols, c0 + side)
+                    pc0 = max(0, c0 - halo)
+                    pc1 = min(cols, c1 + halo)
+                    win = Window(pc0, pr0, pc1 - pc0, pr1 - pr0)
+                    sub_chm = src.read(1, window=win).astype(np.float32)
+                    sub_tf = src.window_transform(win)
+                    detected.extend(
+                        _detect_window_treetops(
+                            sub_chm,
+                            sub_tf,
+                            nodata,
+                            res,
+                            row_offset=pr0,
+                            col_offset=pc0,
+                            core_bounds=(r0, r1, c0, c1),
+                        )
+                    )
+
+    for rec, pt in detected:
+        records.append({"tree_id": len(records) + 1, **rec})
+        points.append(pt)
+
+    session.mkdir(parents=True, exist_ok=True)
     gpkg_path = session / "treetops.gpkg"
     if points:
         import geopandas as gpd

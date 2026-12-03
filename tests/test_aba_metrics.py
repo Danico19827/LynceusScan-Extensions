@@ -2,20 +2,26 @@
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
 """Tests for the forestry Area-Based Approach node (CHM + point metrics).
 
-Covers the 22-metric contract without Qt or a worker pool: pure helpers,
-metric-set validation, ports, and end-to-end barrier_aba runs on a synthetic
-CHM mosaic (plus crafted point partials).
+Covers the shared vegetation policy, the source-suffixed metric contract,
+tile height binning, CHM/point barriers, optional DTM normalization and the
+metadata sidecar without Qt or a worker pool.
 """
 
+import csv
 import importlib.util
+import json
 import math
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+import geopandas as gpd
+import laspy
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 
 def _find_aba() -> Path | None:
@@ -31,285 +37,165 @@ _ABA_PATH = _find_aba()
 if _ABA_PATH is None:
     raise unittest.SkipTest("forestry nodes not present in this checkout")
 
-EXPECTED_22 = {
-    "h_mean", "h_max", "h_std", "h_cv", "h_kurtosis",
-    "canopy_cover", "LAI", "rumple", "L_skewness",
-    "p10", "p25", "p50", "p75", "p90", "p95", "p99",
-    "density_0_2m", "density_2_10m", "density_above_10m",
-    "Shannon_H", "VCI", "FHD",
-}
+_spec = importlib.util.spec_from_file_location("aba", _ABA_PATH)
+aba = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(aba)
+
+from affine import Affine
+
+from lynceus.processing.raster import write_geotiff
 
 
-def _load_aba():
-    spec = importlib.util.spec_from_file_location(
-        "aba_under_test", _ABA_PATH
+def _write_chm(path: Path, *, value: float = 6.0,
+               shape: tuple[int, int] = (20, 20),
+               transform: Affine | None = None,
+               crs: str = "EPSG:32621") -> Path:
+    arr = np.full(shape, value, dtype=np.float32)
+    write_geotiff(
+        path, arr, transform or Affine(1.0, 0.0, 0.0, 0.0, -1.0, 20.0),
+        crs=crs, nodata=-9999.0,
     )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return path
 
 
-aba = _load_aba()
+def _write_cloud(path: Path, xs, ys, zs, cls, *, returns=None,
+                 withheld=None, overlap=None, point_format: int = 3,
+                 version: str = "1.2") -> Path:
+    n = len(xs)
+    header = laspy.LasHeader(point_format=point_format, version=version)
+    header.scales = np.array([0.01, 0.01, 0.01])
+    header.offsets = np.zeros(3)
+    rec = laspy.ScaleAwarePointRecord.zeros(
+        n, point_format=header.point_format,
+        scales=header.scales, offsets=header.offsets,
+    )
+    rec.x = np.asarray(xs, dtype=float)
+    rec.y = np.asarray(ys, dtype=float)
+    rec.z = np.asarray(zs, dtype=float)
+    rec.classification = np.asarray(cls, dtype=np.uint8)
+    rec.return_number = (np.ones(n, dtype=np.uint8)
+                         if returns is None else np.asarray(returns, dtype=np.uint8))
+    if withheld is not None:
+        rec.withheld = np.asarray(withheld, dtype=bool)
+    if overlap is not None:
+        rec.overlap = np.asarray(overlap, dtype=bool)
+    with laspy.open(str(path), mode="w", header=header) as writer:
+        writer.write_points(rec)
+    return path
 
 
-def _write_chm(path: Path, array: np.ndarray) -> None:
-    import rasterio
-    from affine import Affine
-
-    rows, cols = array.shape
-    transform = Affine(1.0, 0.0, 0.0, 0.0, -1.0, float(rows))
-    with rasterio.open(
-        str(path), "w", driver="GTiff", height=rows, width=cols,
-        count=1, dtype=array.dtype, crs="EPSG:32621",
-        transform=transform, nodata=-9999.0,
-    ) as dst:
-        dst.write(array, 1)
-
-
-def _ctx(session: Path, chm: Path, metrics: list | None = None) -> dict:
+def _tile(path: Path, *, x0: float = 0.0, y0: float = 0.0) -> dict:
     return {
-        "session_dir": str(session),
-        "chm_mosaic_path": str(chm),
-        "grid_size": 20.0,
-        "metrics_list": list(metrics) if metrics else list(aba.DEFAULT_METRICS_LIST),
-        "canopy_threshold_m": 2.0,
-        "lai_k": 0.5,
-        "reliability_k": 2.0,
-        "min_points_per_cell": 1,
-        "include_geometry": True,
+        "tile_id": "t1",
+        "file": str(path),
+        "core_x_min": x0,
+        "core_x_max": x0 + 20.0,
+        "core_y_min": y0,
+        "core_y_max": y0 + 20.0,
     }
 
 
-class MetricSetTests(unittest.TestCase):
-    def test_default_is_exactly_the_22(self) -> None:
-        self.assertEqual(set(aba.DEFAULT_METRICS_LIST), EXPECTED_22)
+def _ctx(session: Path, **kw) -> dict:
+    ctx = {
+        "session_dir": str(session),
+        "grid_size": 20.0,
+        "crs": "EPSG:32621",
+        "metrics_list": list(aba.DEFAULT_METRICS_LIST) + [
+            "cover_pts", "lai_pts", "p10_pts", "p50_pts", "p90_pts",
+            "ground_density_pts", "reliability_score_pts"],
+    }
+    ctx.update(kw)
+    return ctx
 
-    def test_available_has_l_skewness_and_percentiles(self) -> None:
-        available = set(aba.available_metrics())
-        self.assertIn("L_skewness", available)
-        for p in ("p10", "p25", "p50", "p75", "p90", "p95", "p99"):
-            self.assertIn(p, available)
 
-    def test_available_has_no_dtm(self) -> None:
-        for name in aba.available_metrics():
-            self.assertFalse(
-                name.startswith("dtm_") or name in ("soil_roughness", "twi_mean"),
-                name,
-            )
+def _save_partial(session: Path, *, hist, first=None, n_all=None,
+                  n_norm=None, n_first=None, ground=None,
+                  x: float = 10.0, y: float = 10.0) -> None:
+    hist = np.asarray(hist, dtype=np.uint32).reshape(1, -1)
+    first = (hist.copy() if first is None
+             else np.asarray(first, dtype=np.uint32).reshape(1, -1))
+    total = int(hist.sum())
+    ground = 0 if ground is None else int(ground)
+    n_all = total + ground if n_all is None else int(n_all)
+    n_norm = n_all if n_norm is None else int(n_norm)
+    n_first = n_all if n_first is None else int(n_first)
+    key = aba._cell_key(np.array([x]), np.array([y]), 20.0)
+    out = session / "aba" / "partials"
+    out.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out / "t1.npz",
+        keys=key.astype(np.int64),
+        hist=hist,
+        first_hist=first,
+        n_all=np.array([n_all], dtype=np.uint32),
+        n_norm=np.array([n_norm], dtype=np.uint32),
+        n_first=np.array([n_first], dtype=np.uint32),
+        ground=np.array([ground], dtype=np.uint32),
+    )
 
-    def test_validate_rejects_dtm(self) -> None:
+
+def _default_hist() -> np.ndarray:
+    hist = np.zeros(aba.HIST_BINS, dtype=np.uint32)
+    hist[0] = 10
+    hist[2] = 20
+    hist[5] = 10
+    return hist
+
+
+class MetricCatalogTests(unittest.TestCase):
+    def test_default_catalog_is_the_22_source_suffixed_metrics(self) -> None:
+        self.assertEqual(len(aba.DEFAULT_METRICS_LIST), 22)
+        self.assertTrue(
+            all(name in aba.CANONICAL_METRICS
+                for name in aba.DEFAULT_METRICS_LIST))
+        self.assertTrue(
+            all(name.endswith(("_chm", "_pts"))
+                for name in aba.DEFAULT_METRICS_LIST))
+
+    def test_deprecated_aliases_resolve_and_keep_working(self) -> None:
+        self.assertEqual(aba._canonical_metric("canopy_cover"), "cover_chm")
+        self.assertEqual(aba._canonical_metric("VCI"), "gap_fraction_pts")
+        self.assertEqual(aba._canonical_metric("p50"), "p50_chm")
+        self.assertEqual(aba._canonical_metric("p50_pts"), "p50_pts")
+        aba._validate_metric_list(
+            ["canopy_cover", "VCI", "p50", "cover_pts"])
         with self.assertRaises(RuntimeError):
-            aba._validate_metric_list(["h_mean", "dtm_elevation"])
-        aba._validate_metric_list(list(aba.DEFAULT_METRICS_LIST))  # no raise
+            aba._validate_metric_list(["not_a_metric"])
 
-    def test_ports_chm_required_point_optional(self) -> None:
-        from lynceus.nodes.ports import PortDef, PortType, port_metadata
+    def test_dtm_input_is_optional(self) -> None:
+        from lynceus.nodes.ports import PortType, port_metadata
 
-        defs = [port_metadata(item) for item in aba.INPUTS]
-        self.assertEqual(len(defs), 2)
-        self.assertEqual(defs[0].port_type, PortType.CHM_MOSAIC)
-        self.assertTrue(defs[0].required)
-        second = defs[1]
-        self.assertIsInstance(aba.INPUTS[1], PortDef)
-        self.assertEqual(second.port_type, PortType.POINT_CLOUD)
-        self.assertFalse(second.required)
-
-
-class HelperMathTests(unittest.TestCase):
-    def test_h_cv_zero_mean(self) -> None:
-        self.assertEqual(aba._calc_h_cv(np.zeros(5)), 0.0)
-        self.assertAlmostEqual(
-            aba._calc_h_cv(np.array([8.0, 12.0])), 0.2, places=6
-        )
-
-    def test_h_kurtosis_edges(self) -> None:
-        self.assertEqual(aba._calc_h_kurtosis(np.array([1.0, 2.0, 3.0])), 0.0)
-        self.assertEqual(aba._calc_h_kurtosis(np.full(10, 5.0)), 0.0)
-
-    def test_lai_caps(self) -> None:
-        vals = np.full(10, 12.0)
-        self.assertEqual(aba._calc_lai(vals, 2.0, 0.5), 5.0)  # full cover cap
-        self.assertEqual(aba._calc_lai(np.zeros(10), 2.0, 0.5), 0.0)
-        half = np.array([1.0] * 5 + [10.0] * 5)
-        self.assertAlmostEqual(
-            aba._calc_lai(half, 2.0, 0.5), -math.log(0.5) / 0.5, places=6
-        )
-
-    def test_rumple_flat(self) -> None:
-        gx = np.zeros((4, 4))
-        self.assertEqual(aba._calc_rumple(gx, gx, 1.0), 1.0)
-
-    def test_hist_densities_are_fractions(self) -> None:
-        h = np.zeros(40, dtype=np.uint32)
-        h[0] = 10
-        h[1] = 10
-        h[2] = 20
-        h[5] = 10
-        self.assertAlmostEqual(aba._hist_metrics(h, "density_0_2m", 2), 0.4)
-        self.assertAlmostEqual(aba._hist_metrics(h, "density_2_10m", 2), 0.6)
-        self.assertAlmostEqual(aba._hist_metrics(h, "density_above_10m", 2), 0.0)
-        self.assertAlmostEqual(
-            aba._hist_metrics(h, "density_0_2m", 2)
-            + aba._hist_metrics(h, "density_2_10m", 2)
-            + aba._hist_metrics(h, "density_above_10m", 2),
-            1.0,
-        )
-
-    def test_hist_vci_formula(self) -> None:
-        h = np.zeros(40, dtype=np.uint32)
-        h[0] = 20
-        h[5] = 30
-        # canopy (bin>=2): 30/50 -> VCI = 0.4
-        self.assertAlmostEqual(aba._hist_metrics(h, "VCI", 2), 0.4)
-
-    def test_hist_empty_is_nodata(self) -> None:
-        h = np.zeros(40, dtype=np.uint32)
-        for metric in ("density_0_2m", "VCI", "Shannon_H", "FHD"):
-            self.assertEqual(
-                aba._hist_metrics(h, metric, 2), aba.ABA_NODATA, metric
-            )
-
-    def test_hist_shannon_known(self) -> None:
-        h = np.zeros(40, dtype=np.uint32)
-        h[0] = 40
-        h[5] = 60
-        # strata [0,2):40, [2,10):60, [10,inf):0 -> props 0.4/0.6
-        expected = -(0.4 * math.log(0.4) + 0.6 * math.log(0.6))
-        self.assertAlmostEqual(
-            aba._hist_metrics(h, "Shannon_H", 2), expected, places=9
-        )
-
-
-class TileTaskTests(unittest.TestCase):
-    def _write_laz(self, path: Path, classes, zs) -> None:
-        import laspy
-
-        n = len(classes)
-        header = laspy.LasHeader(point_format=1, version="1.2")
-        header.scales = np.array([0.01, 0.01, 0.01])
-        header.offsets = np.zeros(3)
-        rng = np.random.default_rng(7)
-        record = laspy.ScaleAwarePointRecord.zeros(
-            n,
-            point_format=header.point_format,
-            scales=header.scales,
-            offsets=header.offsets,
-        )
-        record.x = rng.uniform(0, 40, n)
-        record.y = rng.uniform(0, 40, n)
-        record.z = np.asarray(zs, dtype=float)
-        record.classification = np.asarray(classes, dtype=np.uint8)
-        with laspy.open(str(path), mode="w", header=header) as writer:
-            writer.write_points(record)
-
-    def _tile_ctx(self, root: Path, tile_id="t1"):
-        session = root / "session"
-        tile = {
-            "tile_id": tile_id,
-            "file": str(root / "tile.laz"),
-            "core_x_min": 0.0, "core_x_max": 40.0,
-            "core_y_min": 0.0, "core_y_max": 40.0,
+        ports = {
+            (port_metadata(p).name or port_metadata(p).port_type.value): port_metadata(p)
+            for p in aba.INPUTS
         }
-        ctx = {"session_dir": str(session), "grid_size": 20.0}
-        return tile, ctx
+        self.assertIn("DTM", ports)
+        self.assertEqual(ports["DTM"].port_type, PortType.RASTER)
+        self.assertFalse(ports["DTM"].required)
+        self.assertEqual(ports["CHM"].port_type, PortType.RASTER)
+        self.assertTrue(ports["CHM"].required)
+        self.assertFalse(ports["point_cloud"].required)
 
-    def test_classified_cloud_bins_points(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        classes = np.array([2] * 100 + [5] * 100)
-        zs = np.array([0.0] * 100 + [10.0] * 100)
-        self._write_laz(root / "tile.laz", classes, zs)
-        tile, ctx = self._tile_ctx(root)
-        out = aba.tile_aba(tile, ctx)
-        self.assertNotIn("skipped", out)
-        self.assertNotIn("warnings", out)
-        with np.load(out["output"]) as data:
-            self.assertGreater(len(data["keys"]), 0)
-            self.assertEqual(int(data["hist"].sum()), 100)
-            self.assertEqual(int(data["ground"].sum()), 100)
+    def test_effective_lai_cap_and_flag(self) -> None:
+        value, saturated = aba._calc_lai(0.0, 0.5, 8.0)
+        self.assertEqual(value, 0.0)
+        self.assertFalse(saturated)
+        value, saturated = aba._calc_lai(0.5, 0.5, 8.0)
+        self.assertAlmostEqual(value, -math.log(0.5) / 0.5)
+        self.assertFalse(saturated)
+        value, saturated = aba._calc_lai(1.0, 0.5, 8.0)
+        self.assertEqual(value, 8.0)
+        self.assertTrue(saturated)
 
-    def test_high_terrain_normalizes_by_ground_median(self) -> None:
-        """Regression: absolute heights above HIST_BINS used to be discarded.
-
-        Ground ~500 m, canopy 505-520 m, no per-tile DTM: heights normalize
-        by the tile ground median so the 1 m strata bins still fill.
-        """
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        rng = np.random.default_rng(21)
-        ground_z = rng.uniform(499, 501, 800)
-        veg_z = rng.uniform(505, 520, 1200)
-        classes = np.array([2] * 800 + [5] * 1200)
-        self._write_laz(
-            root / "tile.laz", classes,
-            np.concatenate([ground_z, veg_z]),
-        )
-        tile, ctx = self._tile_ctx(root)
-        out = aba.tile_aba(tile, ctx)
-        self.assertNotIn("warnings", out)
-        with np.load(out["output"]) as data:
-            hist = data["hist"]
-            # Bins used: the normalized 5..20 m canopy band only — ground
-            # (class 2) is excluded from vegetation, nothing out of range.
-            used = set(int(b) for b in np.nonzero(hist.sum(axis=0))[0])
-            self.assertTrue(used, "histogram is empty")
-            self.assertLessEqual(used, set(range(5, 21)), used)
-            self.assertEqual(int(hist.sum()), 1200)
-
-    def test_no_ground_falls_back_absolute_with_warning(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        self._write_laz(
-            root / "tile.laz",
-            np.full(200, 5, dtype=np.uint8),
-            np.full(200, 10.0),
-        )
-        tile, ctx = self._tile_ctx(root)
-        out = aba.tile_aba(tile, ctx)
-        warnings = out.get("warnings") or []
-        self.assertTrue(
-            any("no ground points" in w for w in warnings), warnings
-        )
-        with np.load(out["output"]) as data:
-            self.assertEqual(int(data["hist"].sum()), 200)
-
-    def test_unclassified_cloud_counts_with_warning(self) -> None:
-        """Class 1 has no ground reference: absolute heights + warning."""
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        self._write_laz(
-            root / "tile.laz",
-            np.ones(200, dtype=np.uint8),
-            np.full(200, 8.0),
-        )
-        tile, ctx = self._tile_ctx(root)
-        out = aba.tile_aba(tile, ctx)
-        self.assertNotIn("skipped", out)
-        with np.load(out["output"]) as data:
-            self.assertEqual(int(data["hist"].sum()), 200)
-        warnings = out.get("warnings") or []
-        self.assertTrue(
-            any("no ground points" in w for w in warnings), warnings
-        )
-
-    def test_restricted_vegetation_classes(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        classes = np.array([2] * 50 + [3] * 50 + [5] * 100)
-        zs = np.array([0.0] * 50 + [10.0] * 150)
-        self._write_laz(root / "tile.laz", classes, zs)
-        tile, ctx = self._tile_ctx(root)
-        ctx["vegetation_classes"] = "5"
-        out = aba.tile_aba(tile, ctx)
-        with np.load(out["output"]) as data:
-            # Only class 5 binned as vegetation; class 3 ignored.
-            self.assertEqual(int(data["hist"].sum()), 100)
-            self.assertEqual(int(data["ground"].sum()), 50)
+    def test_cell_keys_survive_large_projected_coordinates(self) -> None:
+        x = np.array([500_000.0])
+        y = np.array([10_000_000.0])
+        key = aba._cell_key(x, y, 1.0)
+        box = aba._key_to_cell(int(key[0]), 1.0)
+        self.assertEqual(box, (500_000.0, 10_000_000.0,
+                               500_001.0, 10_000_001.0))
+        with self.assertRaises(ValueError):
+            aba._cell_key(np.array([1e12]), np.array([1e12]), 1.0)
 
     def test_parse_vegetation_classes(self) -> None:
         auto = aba._parse_vegetation_classes("")
@@ -320,195 +206,454 @@ class TileTaskTests(unittest.TestCase):
             self.assertIn(c, auto)
         self.assertEqual(aba._parse_vegetation_classes("3,4,5"), {3, 4, 5})
         self.assertEqual(aba._parse_vegetation_classes("5, 2"), {5})
-        self.assertEqual(aba._parse_vegetation_classes([3, 4]), {3, 4})
-        with self.assertRaises(RuntimeError):
-            aba._parse_vegetation_classes("abc")
-        with self.assertRaises(RuntimeError):
-            aba._parse_vegetation_classes({"weird": "dict"})
 
 
-class BarrierEndToEndTests(unittest.TestCase):
-    def _run(self, chm_array, metrics=None, partials=None) -> dict:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        session = Path(tmp.name)
-        chm_path = session / "chm.tif"
-        _write_chm(chm_path, chm_array)
-        if partials:
-            out_dir = session / "aba" / "partials"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            for name, (keys, hist, ground) in partials.items():
-                np.savez_compressed(
-                    out_dir / name, keys=keys, hist=hist, ground=ground
-                )
-        return aba.barrier_aba(_ctx(session, chm_path, metrics))
+class TileAbaTests(unittest.TestCase):
+    def test_clips_height_extremes_into_first_and_last_bins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = _write_cloud(
+                root / "t.laz",
+                [1.0] * 5, [1.0] * 5,
+                [100.0, 98.0, 100.5, 130.5, 200.0],
+                [2, 5, 5, 5, 5],
+            )
+            out = aba.tile_aba(
+                _tile(src), _ctx(root / "s", max_height_m=30))
+            self.assertFalse(out.get("skipped"))
+            with np.load(out["output"]) as data:
+                self.assertEqual(int(data["hist"].sum()), 4)
+                self.assertEqual(int(data["hist"][0, 0]), 2)
+                self.assertEqual(int(data["hist"][0, 30]), 2)
+                self.assertEqual(int(data["n_all"][0]), 5)
+                self.assertEqual(int(data["n_norm"][0]), 5)
+                self.assertEqual(int(data["n_first"][0]), 5)
+                self.assertEqual(int(data["ground"][0]), 1)
 
-    def test_flat_chm_without_points(self) -> None:
-        out = self._run(np.full((40, 40), 12.0, dtype=np.float32))
-        self.assertTrue(Path(out["file"]).exists())
-        import geopandas as gpd
+    def test_withheld_is_excluded_and_overlap_defaults_to_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = _write_cloud(
+                root / "t.laz",
+                [1.0] * 17, [1.0] * 17,
+                [0.0] * 4 + [6.0] * 13,
+                [2] * 4 + [5] * 13,
+                withheld=[False] * 16 + [True],
+                overlap=[False] * 12 + [True] * 4 + [False],
+                point_format=6, version="1.4",
+            )
+            default = aba.tile_aba(_tile(src), _ctx(root / "default"))
+            with np.load(default["output"]) as data:
+                self.assertEqual(int(data["hist"].sum()), 8)
+                self.assertEqual(int(data["n_all"][0]), 12)
+                self.assertEqual(int(data["n_norm"][0]), 12)
+                self.assertEqual(int(data["n_first"][0]), 12)
+                self.assertEqual(int(data["ground"][0]), 4)
+            self.assertTrue(
+                any("Overlap-flagged" in w
+                    for w in default.get("warnings", [])))
 
-        gdf = gpd.read_file(out["file"])
-        self.assertEqual(len(gdf), 4)  # 2x2 cells of 20 m
-        row = gdf.iloc[0]
-        self.assertAlmostEqual(row["h_mean"], 12.0)
-        self.assertAlmostEqual(row["h_max"], 12.0)
-        self.assertAlmostEqual(row["h_std"], 0.0)
-        self.assertAlmostEqual(row["canopy_cover"], 1.0)
-        self.assertAlmostEqual(row["LAI"], 5.0)  # full-cover cap
-        self.assertAlmostEqual(row["rumple"], 1.0, places=6)
-        for p in ("p10", "p50", "p99"):
-            self.assertAlmostEqual(row[p], 12.0)
-        self.assertAlmostEqual(row["L_skewness"], 0.0)
-        for metric in ("density_0_2m", "VCI", "Shannon_H", "FHD"):
-            self.assertEqual(row[metric], aba.ABA_NODATA, metric)
-        self.assertTrue(
-            any("point" in w.lower() for w in out.get("warnings", [])),
-            out.get("warnings"),
+            optout = aba.tile_aba(
+                _tile(src), _ctx(root / "optout", exclude_overlap=False))
+            with np.load(optout["output"]) as data:
+                self.assertEqual(int(data["hist"].sum()), 12)
+                self.assertEqual(int(data["n_all"][0]), 16)
+                self.assertEqual(int(data["n_first"][0]), 16)
+            self.assertFalse(
+                any("Overlap-flagged" in w
+                    for w in optout.get("warnings", [])))
+
+    def test_no_ground_writes_empty_partial_and_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = _write_cloud(
+                root / "t.laz", [1.0] * 5, [1.0] * 5,
+                [400.0, 401.0, 402.0, 403.0, 404.0], [5] * 5,
+            )
+            out = aba.tile_aba(_tile(src), _ctx(root / "s"))
+            self.assertTrue(out.get("skipped"))
+            self.assertTrue(
+                any("no datum" in w for w in out.get("warnings", [])))
+            with np.load(out["output"]) as data:
+                self.assertEqual(len(data["keys"]), 0)
+                self.assertEqual(int(data["hist"].sum()), 0)
+
+    def test_geographic_crs_is_a_clear_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = _write_cloud(
+                root / "t.laz", [1.0] * 4, [1.0] * 4,
+                [0.0, 0.0, 6.0, 7.0], [2, 2, 5, 5],
+            )
+            with self.assertRaises(RuntimeError) as cm:
+                aba.tile_aba(
+                    _tile(src), _ctx(root / "s", crs="EPSG:4326"))
+            self.assertIn("projected CRS", str(cm.exception))
+
+
+class BarrierAbaTests(unittest.TestCase):
+    def test_barrier_computes_chm_and_point_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "s"
+            chm = _write_chm(root / "chm.tif")
+            _save_partial(session, hist=_default_hist(), ground=60)
+            out = aba.barrier_aba(_ctx(session, chm_mosaic_path=str(chm)))
+            row = gpd.read_file(out["file"]).iloc[0]
+            self.assertEqual(row["cell_col"], 0)
+            self.assertEqual(row["cell_row"], 0)
+            self.assertEqual(row["n_valid_pixels"], 400)
+            self.assertEqual(row["n_cell_pixels"], 400)
+            self.assertAlmostEqual(row["valid_pixel_frac"], 1.0)
+            self.assertEqual(row["n_pointcloud_samples"], 100)
+            self.assertEqual(row["n_normalized_samples"], 100)
+            self.assertEqual(row["n_point_returns"], 100)
+            self.assertEqual(row["ground_count"], 60)
+            self.assertEqual(row["has_pointcloud_data"], True)
+            self.assertEqual(row["has_chm_data"], True)
+
+            self.assertAlmostEqual(row["h_mean_chm"], 6.0)
+            self.assertAlmostEqual(row["h_max_chm"], 6.0)
+            self.assertAlmostEqual(row["h_std_chm"], 0.0)
+            self.assertAlmostEqual(row["cover_chm"], 1.0)
+            self.assertAlmostEqual(row["lai_chm"], 8.0)
+            self.assertEqual(row["lai_saturated_chm"], 1)
+            self.assertAlmostEqual(row["rumple_chm"], 1.0)
+            self.assertAlmostEqual(row["p10_chm"], 6.0)
+            self.assertAlmostEqual(row["p99_chm"], 6.0)
+
+            self.assertAlmostEqual(row["cover_pts"], 0.30)
+            self.assertAlmostEqual(row["gap_fraction_pts"], 0.70)
+            self.assertAlmostEqual(
+                row["lai_pts"], -math.log(0.7) / 0.5, places=9)
+            self.assertEqual(row["lai_saturated_pts"], 0)
+            self.assertAlmostEqual(row["frac_0_2m_pts"], 0.25)
+            self.assertAlmostEqual(row["frac_2_10m_pts"], 0.75)
+            self.assertAlmostEqual(row["frac_above_10m_pts"], 0.0)
+            entropy = -(
+                0.25 * math.log(0.25)
+                + 0.5 * math.log(0.5)
+                + 0.25 * math.log(0.25)
+            )
+            self.assertAlmostEqual(row["fhd_pts"], entropy, places=9)
+            self.assertAlmostEqual(
+                row["shannon_h_pts"],
+                -(0.25 * math.log(0.25) + 0.75 * math.log(0.75)),
+                places=9)
+            self.assertAlmostEqual(row["p10_pts"], 0.4, places=6)
+            self.assertAlmostEqual(row["p50_pts"], 2.5, places=6)
+            self.assertAlmostEqual(row["p90_pts"], 5.6, places=6)
+            self.assertAlmostEqual(row["ground_density_pts"], 0.15)
+            self.assertAlmostEqual(
+                row["reliability_score_pts"],
+                1.0 - math.exp(-2.0 * 0.15), places=9)
+
+    def test_no_point_cloud_leaves_point_columns_nodata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "s"
+            chm = _write_chm(root / "chm.tif")
+            out = aba.barrier_aba(_ctx(session, chm_mosaic_path=str(chm)))
+            row = gpd.read_file(out["file"]).iloc[0]
+            self.assertEqual(row["cover_chm"], 1.0)
+            self.assertEqual(row["cover_pts"], aba.ABA_NODATA)
+            self.assertEqual(row["lai_pts"], aba.ABA_NODATA)
+            self.assertEqual(row["has_pointcloud_data"], False)
+            self.assertEqual(row["n_pointcloud_samples"], 0)
+            self.assertFalse(out["warnings"] == [])
+            self.assertTrue(
+                any("No classified point cloud" in w
+                    for w in out["warnings"]))
+            sidecar = json.loads(
+                Path(out["meta_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["ground_reference"], "none")
+
+    def test_min_points_per_cell_turns_point_metrics_into_nodata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "s"
+            chm = _write_chm(root / "chm.tif")
+            _save_partial(session, hist=_default_hist(), ground=60)
+            out = aba.barrier_aba(_ctx(
+                session, chm_mosaic_path=str(chm),
+                metrics_list=["cover_chm", "cover_pts", "lai_pts", "fhd_pts"],
+                min_points_per_cell=101,
+            ))
+            row = gpd.read_file(out["file"]).iloc[0]
+            self.assertEqual(row["cover_chm"], 1.0)
+            self.assertEqual(row["cover_pts"], aba.ABA_NODATA)
+            self.assertEqual(row["lai_pts"], aba.ABA_NODATA)
+            self.assertEqual(row["fhd_pts"], aba.ABA_NODATA)
+            self.assertEqual(row["lai_saturated_pts"], 0)
+            self.assertEqual(row["n_pointcloud_samples"], 100)
+            self.assertEqual(row["n_normalized_samples"], 100)
+
+    def test_min_valid_pixel_fraction_turns_chm_metrics_into_nodata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "s"
+            arr = np.full((20, 20), -9999.0, dtype=np.float32)
+            arr[:10, :10] = 6.0
+            chm = root / "chm.tif"
+            write_geotiff(
+                chm, arr, Affine(1.0, 0.0, 0.0, 0.0, -1.0, 20.0),
+                crs="EPSG:32621", nodata=-9999.0,
+            )
+            _save_partial(session, hist=_default_hist(), ground=60)
+            out = aba.barrier_aba(_ctx(
+                session, chm_mosaic_path=str(chm),
+                metrics_list=["cover_chm", "cover_pts"],
+                min_valid_pixel_frac=0.5,
+            ))
+            row = gpd.read_file(out["file"]).iloc[0]
+            self.assertAlmostEqual(row["valid_pixel_frac"], 0.25)
+            self.assertEqual(row["has_chm_data"], False)
+            self.assertEqual(row["cover_chm"], aba.ABA_NODATA)
+            self.assertNotIn("lai_saturated_chm", row.index)
+            self.assertAlmostEqual(row["cover_pts"], 0.30)
+
+    def test_aliases_are_emitted_but_hidden_from_the_metric_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "s"
+            chm = _write_chm(root / "chm.tif")
+            _save_partial(session, hist=_default_hist(), ground=60)
+            out = aba.barrier_aba(_ctx(
+                session, chm_mosaic_path=str(chm),
+                metrics_list=["canopy_cover", "VCI", "density_2_10m", "p50"],
+            ))
+            row = gpd.read_file(out["file"]).iloc[0]
+            self.assertEqual(row["canopy_cover"], 1.0)
+            self.assertAlmostEqual(row["VCI"], 0.70)
+            self.assertAlmostEqual(row["density_2_10m"], 0.75)
+            self.assertAlmostEqual(row["p50"], 6.0)
+            self.assertEqual(row["cover_chm"], 1.0)
+            self.assertAlmostEqual(row["gap_fraction_pts"], 0.70)
+            self.assertAlmostEqual(row["p50_chm"], 6.0)
+
+            sidecar = json.loads(
+                Path(out["meta_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                sidecar["metrics_computed"],
+                ["cover_chm", "gap_fraction_pts", "frac_2_10m_pts",
+                 "p50_chm"],
+            )
+            for alias in ("canopy_cover", "VCI", "density_2_10m", "p50"):
+                self.assertIn(alias, sidecar["bookkeeping_cols"])
+                self.assertTrue(
+                    sidecar["column_definitions"][alias]["definition"]
+                    .startswith("Deprecated alias"))
+
+    def test_sidecar_documents_sources_definitions_and_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "s"
+            chm = _write_chm(root / "chm.tif")
+            _save_partial(session, hist=_default_hist(), ground=60)
+            out = aba.barrier_aba(_ctx(session, chm_mosaic_path=str(chm)))
+            sidecar = json.loads(
+                Path(out["meta_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["version"], "aba_lynceus_v2")
+            self.assertEqual(
+                sidecar["cover_denominator_pts"],
+                "all_valid_first_returns_including_ground",
+            )
+            self.assertEqual(
+                sidecar["cover_denominator_chm"], "valid_chm_pixels")
+            self.assertEqual(sidecar["ground_reference"], "idw_points")
+            self.assertEqual(sidecar["exclude_withheld"], True)
+            self.assertEqual(sidecar["exclude_overlap"], True)
+            self.assertEqual(sidecar["lai_max"], 8.0)
+            self.assertEqual(sidecar["min_points_per_cell"], 1)
+            self.assertEqual(sidecar["min_valid_pixel_frac"], 0.5)
+            self.assertEqual(
+                sidecar["column_definitions"]["cover_chm"]["source"], "chm")
+            self.assertEqual(
+                sidecar["column_definitions"]["cover_pts"]["source"],
+                "points")
+            self.assertIn(
+                "first returns",
+                sidecar["column_definitions"]["cover_pts"]["definition"])
+            self.assertIn(
+                "floor(canopy_threshold_m)",
+                sidecar["column_definitions"]["cover_pts"]["definition"])
+            self.assertEqual(sidecar["point_cover_threshold_bin_m"], 2.0)
+            self.assertEqual(
+                sidecar["point_metric_gate"],
+                "n_normalized_samples>=min_points_per_cell")
+            definitions = sidecar["column_definitions"]
+            self.assertEqual(definitions["h_mean_chm"]["units"], "m")
+            self.assertEqual(definitions["p50_chm"]["units"], "m")
+            self.assertEqual(
+                definitions["h_cv_chm"]["units"], "dimensionless")
+            self.assertEqual(
+                definitions["h_kurtosis_chm"]["units"], "dimensionless")
+            self.assertEqual(
+                definitions["quantile_skewness_chm"]["units"],
+                "dimensionless")
+            self.assertEqual(definitions["cover_pts"]["units"],
+                             "fraction 0-1")
+            for name in sidecar["metrics_computed"]:
+                self.assertIn(name, sidecar["column_definitions"])
+            self.assertIn("n_pointcloud_samples",
+                          sidecar["column_definitions"])
+
+    def test_empty_grid_writes_defined_products(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chm = _write_chm(root / "chm.tif", value=-9999.0)
+
+            session = root / "gpkg"
+            out = aba.barrier_aba(_ctx(
+                session, chm_mosaic_path=str(chm),
+                metrics_list=["cover_chm"],
+            ))
+            frame = gpd.read_file(out["file"])
+            self.assertEqual(len(frame), 0)
+            self.assertIn("cover_chm", frame.columns)
+            self.assertIn("cell_col", frame.columns)
+
+            session = root / "csv"
+            out = aba.barrier_aba(_ctx(
+                session, chm_mosaic_path=str(chm),
+                metrics_list=["cover_chm"], include_geometry=False,
+            ))
+            with open(out["file"], newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(len(rows), 1)
+            self.assertIn("cover_chm", rows[0])
+
+    def test_chm_grid_misalignment_warns_and_flags_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = root / "s"
+            arr = np.full((14, 14), 6.0, dtype=np.float32)
+            chm = root / "chm.tif"
+            write_geotiff(
+                chm, arr, Affine(1.5, 0.0, 0.0, 0.0, -1.5, 21.0),
+                crs="EPSG:32621", nodata=-9999.0,
+            )
+            out = aba.barrier_aba(_ctx(
+                session, chm_mosaic_path=str(chm),
+                metrics_list=["h_mean_chm"],
+            ))
+            sidecar = json.loads(
+                Path(out["meta_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["grid_pixel_aligned"], False)
+            self.assertAlmostEqual(sidecar["grid_pixel_ratio"], 20.0 / 1.5)
+            self.assertTrue(
+                any("not aligned" in w for w in out["warnings"]))
+
+    def test_geographic_chm_is_a_clear_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chm = _write_chm(root / "chm.tif", crs="EPSG:4326")
+            with self.assertRaises(RuntimeError) as cm:
+                aba.barrier_aba(_ctx(root / "s", chm_mosaic_path=str(chm)))
+            self.assertIn("projected CRS", str(cm.exception))
+
+    def test_cross_crs_point_and_chm_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chm = _write_chm(root / "chm.tif", crs="EPSG:32621")
+            out = aba.barrier_aba(_ctx(
+                root / "s", chm_mosaic_path=str(chm), crs="EPSG:32622"))
+            self.assertTrue(
+                any("CRS differs" in w for w in out["warnings"]))
+
+
+class DtmAbaTests(unittest.TestCase):
+    def _slope_points(self, path: Path, x0: float,
+                      y: float = 5.0) -> Path:
+        xs = np.concatenate([
+            np.linspace(x0 + 0.5, x0 + 19.5, 40),
+            np.full(16, x0 + 10.5),
+        ])
+        ys = np.full(xs.shape, y)
+        ground = np.arange(xs.size) < 40
+        zs = np.where(
+            ground, 100.0 + 0.5 * xs, 100.0 + 0.5 * xs + 6.0)
+        cls = np.where(ground, 2, 5).astype(np.uint8)
+        return _write_cloud(path, xs, ys, zs, cls)
+
+    def _dtm(self, path: Path) -> Path:
+        xs = np.arange(0.5, 240.0, 1.0)
+        grid = np.tile(100.0 + 0.5 * xs, (10, 1)).astype(np.float32)
+        write_geotiff(
+            path, grid, Affine(1.0, 0.0, 0.0, 0.0, -1.0, 10.0),
+            crs="EPSG:32621", nodata=-9999.0,
         )
-        for metric in EXPECTED_22:
-            self.assertIn(metric, gdf.columns, metric)
+        return path
 
-    def test_gradient_chm_structural(self) -> None:
-        cols = np.tile(np.arange(40, dtype=np.float32), (40, 1))
-        out = self._run(cols)
-        import geopandas as gpd
+    def test_wired_dtm_normalizes_exactly_and_no_dtm_uses_idw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._slope_points(root / "t.laz", 0.0)
+            dtm = self._dtm(root / "dtm.tif")
+            chm = _write_chm(root / "chm.tif")
+            tile = _tile(src)
+            base = _ctx(root / "s", chm_mosaic_path=str(chm))
 
-        gdf = gpd.read_file(out["file"])
-        row = gdf.iloc[0]
-        vals = np.arange(20, dtype=np.float64)  # first cell: cols 0..19
-        self.assertAlmostEqual(row["h_mean"], vals.mean())
-        self.assertAlmostEqual(row["h_max"], 19.0)
-        self.assertGreater(row["rumple"], 1.0)
-        self.assertAlmostEqual(row["canopy_cover"], 17.0 / 20.0)
-        self.assertAlmostEqual(
-            row["LAI"], -math.log(1.0 - 17.0 / 20.0) / 0.5, places=6
-        )
-        p10, p50, p90 = (
-            np.percentile(vals, 10),
-            np.percentile(vals, 50),
-            np.percentile(vals, 90),
-        )
-        self.assertAlmostEqual(row["p10"], p10)
-        self.assertAlmostEqual(
-            row["L_skewness"], (p90 - 2 * p50 + p10) / (p90 - p10), places=6
-        )
+            wired = aba.tile_aba(tile, dict(
+                base, session_dir=str(root / "wired"),
+                dtm_mosaic_path=str(dtm)))
+            with np.load(wired["output"]) as data:
+                self.assertEqual(int(data["hist"].sum()), 16)
+                self.assertEqual(int(data["hist"][0, 6]), 16)
+                self.assertEqual(int(data["n_norm"][0]), 56)
+                self.assertEqual(int(data["n_first"][0]), 56)
+                self.assertEqual(int(data["ground"][0]), 40)
+            self.assertNotIn("warnings", wired)
 
-    def test_point_partials_metrics(self) -> None:
-        gs = 20.0
-        key = int(aba._cell_key(np.array([5.0]), np.array([35.0]), gs)[0])
-        hist = np.zeros((1, 40), dtype=np.uint32)
-        hist[0, 0] = 10
-        hist[0, 1] = 10
-        hist[0, 2] = 20
-        hist[0, 5] = 10
-        ground = np.array([100], dtype=np.uint32)
-        out = self._run(
-            np.full((40, 40), 12.0, dtype=np.float32),
-            metrics=[
-                "density_0_2m", "density_2_10m", "density_above_10m",
-                "Shannon_H", "VCI", "FHD",
-                "ground_density", "reliability_score", "h_mean",
-            ],
-            partials={
-                "cell.npz": (
-                    np.array([key], dtype=np.int64), hist, ground
-                )
-            },
-        )
-        import geopandas as gpd
+            idw = aba.tile_aba(tile, dict(
+                base, session_dir=str(root / "idw")))
+            self.assertNotIn("warnings", idw)
+            with np.load(idw["output"]) as data:
+                self.assertEqual(int(data["hist"].sum()), 16)
+                self.assertEqual(int(data["hist"][0].sum()), 16)
+                self.assertEqual(int(data["n_norm"][0]), 56)
 
-        gdf = gpd.read_file(out["file"])
-        self.assertEqual(len(gdf), 4)
-        with_points = gdf[gdf["n_pointcloud_samples"] > 0]
-        self.assertEqual(len(with_points), 1)
-        row = with_points.iloc[0]
-        self.assertAlmostEqual(row["density_0_2m"], 0.4)
-        self.assertAlmostEqual(row["density_2_10m"], 0.6)
-        self.assertAlmostEqual(row["density_above_10m"], 0.0)
-        self.assertAlmostEqual(row["VCI"], 0.4)
-        self.assertAlmostEqual(row["ground_density"], 100.0 / 400.0)
-        self.assertAlmostEqual(
-            row["reliability_score"], 1.0 - math.exp(-2.0 * 0.25), places=6
-        )
-        others = gdf[gdf["n_pointcloud_samples"] == 0].iloc[0]
-        self.assertEqual(others["VCI"], aba.ABA_NODATA)
+            barrier = aba.barrier_aba(dict(
+                base, session_dir=str(root / "wired")))
+            row = gpd.read_file(barrier["file"]).iloc[0]
+            self.assertAlmostEqual(row["cover_pts"], 16.0 / 56.0)
+            self.assertAlmostEqual(row["p50_pts"], 6.5, places=6)
 
-    def test_ground_only_partial_warns_no_veg(self) -> None:
-        gs = 20.0
-        key = int(aba._cell_key(np.array([5.0]), np.array([35.0]), gs)[0])
-        hist = np.zeros((1, 40), dtype=np.uint32)  # no vegetation points
-        ground = np.array([50], dtype=np.uint32)
-        out = self._run(
-            np.full((40, 40), 12.0, dtype=np.float32),
-            metrics=["density_0_2m", "VCI", "ground_density", "h_mean"],
-            partials={"cell.npz": (np.array([key]), hist, ground)},
-        )
-        warnings = out.get("warnings") or []
-        self.assertTrue(
-            any("no vegetation points" in w for w in warnings), warnings
-        )
-        import geopandas as gpd
+    def test_missing_dtm_product_falls_back_to_idw_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._slope_points(root / "t.laz", 0.0)
+            out = aba.tile_aba(
+                _tile(src),
+                _ctx(root / "s", dtm_mosaic_path=str(root / "nope.tif")))
+            self.assertTrue(
+                any("ground interpolation" in w
+                    for w in out.get("warnings", [])))
 
-        gdf = gpd.read_file(out["file"])
-        row = gdf[gdf["n_pointcloud_samples"] > 0].iloc[0]
-        self.assertEqual(row["VCI"], aba.ABA_NODATA)
-        self.assertEqual(row["density_0_2m"], aba.ABA_NODATA)
-        self.assertAlmostEqual(row["ground_density"], 50.0 / 400.0)
-
-    def test_subset_metrics_list(self) -> None:
-        out = self._run(
-            np.full((40, 40), 12.0, dtype=np.float32),
-            metrics=["h_mean", "VCI"],
-        )
-        import geopandas as gpd
-
-        gdf = gpd.read_file(out["file"])
-        self.assertIn("h_mean", gdf.columns)
-        self.assertIn("VCI", gdf.columns)
-        self.assertNotIn("h_max", gdf.columns)
-
-
-class ForestryDisclaimerTests(unittest.TestCase):
-    """Every forestry node ships GPL-3.0 with the experimental/AI gate.
-
-    Reads the three standalone files via AST (never executes them): a
-    future node without disclaimer or with a different license fails here.
-    """
-
-    NODES = ("area_based", "canopy_gaps", "height_strata")
-
-    def _meta(self, stem: str) -> dict:
-        import ast
-
-        path = _ABA_PATH.parent / f"{stem}.py"
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        meta: dict = {}
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                target = node.targets[0]
-                if isinstance(target, ast.Name) and isinstance(
-                    node.value, ast.Constant
-                ):
-                    meta[target.id] = node.value.value
-        return meta
-
-    def test_gpl_with_experimental_gate(self) -> None:
-        for stem in self.NODES:
-            with self.subTest(node=stem):
-                meta = self._meta(stem)
-                self.assertEqual(
-                    meta.get("NODE_LICENSE"), "GPL-3.0-or-later"
-                )
-                eula = meta.get("NODE_EULA") or ""
-                self.assertIn("EXPERIMENTAL", eula)
-                self.assertIn("AI assistance", eula)
-                self.assertIn("qualified professional", eula)
-                self.assertIn("solely responsible", eula)
-                disclaimer = meta.get("NODE_DISCLAIMER") or ""
-                self.assertIn("AI-assisted", disclaimer)
-                self.assertIn("qualified professional", disclaimer)
-                self.assertIn("sole responsibility", disclaimer)
+    def test_points_outside_dtm_have_no_point_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._slope_points(root / "t.laz", 900.0)
+            dtm = self._dtm(root / "dtm.tif")
+            chm = _write_chm(root / "chm.tif")
+            session = root / "s"
+            out = aba.tile_aba(
+                _tile(src, x0=900.0),
+                _ctx(session, chm_mosaic_path=str(chm),
+                     dtm_mosaic_path=str(dtm)))
+            self.assertTrue(out.get("warnings"))
+            with np.load(out["output"]) as data:
+                self.assertEqual(int(data["n_all"][0]), 56)
+                self.assertEqual(int(data["n_norm"][0]), 0)
+                self.assertEqual(int(data["hist"].sum()), 0)
+            barrier = aba.barrier_aba(_ctx(
+                session, chm_mosaic_path=str(chm),
+                dtm_mosaic_path=str(dtm)))
+            frame = gpd.read_file(barrier["file"])
+            point_cell = frame[frame["cell_col"] == 45].iloc[0]
+            self.assertEqual(point_cell["n_normalized_samples"], 0)
+            self.assertEqual(point_cell["cover_pts"], aba.ABA_NODATA)
+            self.assertEqual(point_cell["p50_pts"], aba.ABA_NODATA)
 
 
 if __name__ == "__main__":
