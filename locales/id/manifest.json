@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "id",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "kind": "locale",
   "display_name": "Bahasa Indonesia",
   "description": "Indonesian language pack for LynceusScan.",

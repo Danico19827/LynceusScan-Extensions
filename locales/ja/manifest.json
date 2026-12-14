@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "ja",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "kind": "locale",
   "display_name": "日本語",
   "description": "Japanese language pack for LynceusScan.",

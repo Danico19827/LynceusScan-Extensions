@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "id": "pl",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "kind": "locale",
   "display_name": "Polski",
   "description": "Polish language pack for LynceusScan.",
