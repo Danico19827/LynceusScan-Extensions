@@ -7,6 +7,8 @@ First-party and community extensions for
 nodes and language packs, distributed as single `.lxpkg` files.
 
 - Catalog: [CATALOG.md](CATALOG.md)
+- Signed catalog feed: https://extensiones-lynceus.lynceusscan.workers.dev/v1/index.json (`key_id: lynceus-2026-01`, 20 packages)
+- Target core release: LynceusScan `0.1.0b7` (Beta 7)
 - LynceusScan core: https://github.com/Danico19827/LynceusScan
 - Website & docs: https://danico19827.github.io/LynceusScan-Web/
 - Issues: https://github.com/Danico19827/LynceusScan-Extensions/issues
@@ -26,9 +28,9 @@ show it once before first use.
 
 | Path | Contents |
 |---|---|
-| `nodes/forestry/` | Forestry analysis nodes: Area-Based Approach, Canopy Gaps, Height Strata, Treetops, Tree Crowns (experimental, EULA) |
-| `nodes/openmeteo/` | Open-Meteo weather query by survey location |
-| `locales/` | Language packs (Spanish, Russian, Italian, Brazilian Portuguese, Chinese, Hindi, Arabic, French, Bengali, German, Indonesian, Japanese, Korean, Polish) and the core string snapshot used by the tests |
+| `nodes/forestry/` | Forestry analysis nodes at `0.1.4`: Area-Based Approach, Canopy Gaps, Height Strata, Treetops, Tree Crowns (experimental, EULA) |
+| `nodes/openmeteo/` | Open-Meteo weather query by survey location (`0.1.4`) |
+| `locales/` | 14 language packs at `0.1.1` (4,638 keys each, 100% parity with LynceusScan `0.1.0b7`: `ar`, `bn`, `de`, `es`, `fr`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt-BR`, `ru`, `zh`) and the core string snapshot used by the tests |
 | `tests/` | Headless test suite for the packs and the nodes |
 
 ## Development
@@ -50,7 +52,8 @@ python -m unittest discover -s tests
 ```
 
 The locale coverage test validates every pack against
-`locales/_core_strings.json`, a snapshot of the core's user-visible strings.
+`locales/_core_strings.json`, a snapshot of the core's user-visible strings
+(4,638 keys for LynceusScan `0.1.0b7`).
 The snapshot is regenerated from the core checkout on each core release
 (helper: `write_core_strings_snapshot()` in the core's
 `tests/test_i18n_extract.py`); never hand-edit it.

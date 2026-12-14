@@ -8,6 +8,8 @@ procesamiento y packs de idioma, distribuidos como archivos `.lxpkg`
 individuales.
 
 - Catálogo: [CATALOG.md](CATALOG.md)
+- Feed firmado del catálogo: https://extensiones-lynceus.lynceusscan.workers.dev/v1/index.json (`key_id: lynceus-2026-01`, 20 paquetes)
+- Release objetivo del core: LynceusScan `0.1.0b7` (Beta 7)
 - Núcleo de LynceusScan: https://github.com/Danico19827/LynceusScan
 - Sitio y docs: https://danico19827.github.io/LynceusScan-Web/
 - Issues: https://github.com/Danico19827/LynceusScan-Extensions/issues
@@ -27,9 +29,9 @@ una EULA la muestran una vez antes del primer uso.
 
 | Ruta | Contenido |
 |---|---|
-| `nodes/forestry/` | Nodos de análisis forestal: Area-Based Approach, Canopy Gaps, Height Strata, Treetops, Tree Crowns (experimentales, EULA) |
-| `nodes/openmeteo/` | Consulta meteorológica a Open-Meteo según la ubicación del levantamiento |
-| `locales/` | Packs de idioma (español, ruso, italiano, portugués brasileño, chino, hindi, árabe, francés, bengalí, alemán, indonesio, japonés, coreano, polaco) y el snapshot de strings del core que usan los tests |
+| `nodes/forestry/` | Nodos de análisis forestal en `0.1.4`: Area-Based Approach, Canopy Gaps, Height Strata, Treetops, Tree Crowns (experimentales, EULA) |
+| `nodes/openmeteo/` | Consulta meteorológica a Open-Meteo según la ubicación del levantamiento (`0.1.4`) |
+| `locales/` | 14 packs de idioma en `0.1.1` (4,638 claves cada uno, 100% de paridad con LynceusScan `0.1.0b7`: `ar`, `bn`, `de`, `es`, `fr`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt-BR`, `ru`, `zh`) y el snapshot de strings del core que usan los tests |
 | `tests/` | Suite headless de los packs y los nodos |
 
 ## Desarrollo
@@ -51,7 +53,8 @@ python -m unittest discover -s tests
 ```
 
 El test de cobertura de idiomas valida cada pack contra
-`locales/_core_strings.json`, un snapshot de los strings visibles del core.
+`locales/_core_strings.json`, un snapshot de los strings visibles del core
+(4,638 claves para LynceusScan `0.1.0b7`).
 El snapshot se regenera desde el checkout del core en cada release del core
 (helper: `write_core_strings_snapshot()` en
 `tests/test_i18n_extract.py` del core); nunca se edita a mano.
